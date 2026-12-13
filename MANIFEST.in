@@ -1,0 +1,5 @@
+include README.md README_ZH.md CHANGELOG.md CONTRIBUTING.md SECURITY.md
+include docs/*.md
+include examples/*.py examples/README.md
+include tests/*.py
+include scripts/check_release.py

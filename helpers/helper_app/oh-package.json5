@@ -1,0 +1,6 @@
+{
+  "modelVersion": "6.1.0",
+  "description": "harmony-use probe + clipboard helper app (reference implementation)",
+  "dependencies": {},
+  "devDependencies": {}
+}

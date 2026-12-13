@@ -1,0 +1,37 @@
+{
+  "app": {
+    // Signing is intentionally NOT configured in this reference scaffold.
+    // Copy this project, then either:
+    //   1. use DevEco Studio automated signing (recommended for personal devices), or
+    //   2. drop your own debug certificate material here (see README.md).
+    "signingConfigs": [],
+    "products": [
+      {
+        "name": "default",
+        "signingConfig": "default",
+        // Align these with the SDK you have installed. 6.1.0(23) is what the
+        // reference machine builds against; any API >= 12 SDK works because the
+        // probe surface only uses API 12-era components.
+        "targetSdkVersion": "6.1.0(23)",
+        "compatibleSdkVersion": "5.0.0(12)",
+        "runtimeOS": "HarmonyOS"
+      }
+    ],
+    "buildModeSet": [
+      { "name": "debug" },
+      { "name": "release" }
+    ]
+  },
+  "modules": [
+    {
+      "name": "entry",
+      "srcPath": "./entry",
+      "targets": [
+        {
+          "name": "default",
+          "applyToProducts": ["default"]
+        }
+      ]
+    }
+  ]
+}

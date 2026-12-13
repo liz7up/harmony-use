@@ -1,0 +1,16 @@
+{
+  "string": [
+    {
+      "name": "module_desc",
+      "value": "harmony-use probe helper"
+    },
+    {
+      "name": "EntryAbility_desc",
+      "value": "probe surface + clipboard helper"
+    },
+    {
+      "name": "EntryAbility_label",
+      "value": "HU Probe Helper"
+    }
+  ]
+}

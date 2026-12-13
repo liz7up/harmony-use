@@ -1,0 +1,10 @@
+{
+  "app": {
+    "bundleName": "org.harmonyuse.helper",
+    "vendor": "harmony-use",
+    "versionCode": 1000002,
+    "versionName": "0.2.1",
+    "icon": "$media:app_icon",
+    "label": "$string:app_name"
+  }
+}

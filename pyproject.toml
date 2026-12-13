@@ -1,0 +1,38 @@
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "harmony-use"
+dynamic = ["version"]
+description = "Computer-use toolkit for HarmonyOS PC, tablet, and phone"
+readme = "docs/PYPI.md"
+requires-python = ">=3.10"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{name = "harmony-use contributors"}]
+keywords = ["harmonyos", "openharmony", "computer-use", "mcp", "automation"]
+
+[project.optional-dependencies]
+vision = ["Pillow>=10.0"]
+
+[project.scripts]
+harmony-use = "harmony_use.cli:main"
+harmony-use-mcp = "harmony_use.mcp.server:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.dynamic]
+version = {attr = "harmony_use.__version__"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["harmony_use", "harmony_use.*"]
+namespaces = false
+
+[project.urls]
+Changelog = "https://github.com/liz7up/harmony-use/blob/master/CHANGELOG.md"
+Homepage = "https://github.com/liz7up/harmony-use"
+Repository = "https://github.com/liz7up/harmony-use"
+Issues = "https://github.com/liz7up/harmony-use/issues"

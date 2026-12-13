@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.3.0 · Unreleased
+## 0.3.0 · 2026-12-13
 
-The first planned public release targets Python 3.10+ and keeps Pillow optional.
+The first public release targets Python 3.10+ and keeps Pillow optional.
 
 ### Added
 

@@ -4,11 +4,14 @@ This first public release brings Python, CLI and MCP automation to HarmonyOS dev
 
 ## Try it
 
+Install the wheel attached to this release with Python 3.10 or newer. Connect an authorized device and check the model before capturing the screen.
+
 ```sh
-uvx --from harmony-use==0.3.0 harmony-use doctor
+python -m pip install https://github.com/liz7up/harmony-use/releases/download/v0.3.0/harmony_use-0.3.0-py3-none-any.whl
+harmony-use doctor
 ```
 
-Check the selected model and use the suggested screenshot command. With multiple devices, add `--target TARGET_ID`. For a persistent install run `python -m pip install harmony-use==0.3.0`. For MCP start with `harmony-use-mcp --dry-run` and call `get_device_info`.
+With multiple devices, add `--target TARGET_ID` to each command. For MCP start with `harmony-use-mcp --dry-run` and call `get_device_info`.
 
 ## What changed
 

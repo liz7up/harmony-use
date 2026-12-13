@@ -13,7 +13,7 @@ Computer-use toolkit for **HarmonyOS PC, tablet, and phone**. It gives Python pr
 
 `harmony-use` is designed around the OpenHarmony developer tools already present on a device. It has **no required third-party Python runtime dependencies**: the core package and MCP server use only the Python 3.10+ standard library. Pillow is an optional `vision` extra used only for numbered visual grounding, image cropping, and pixel-diff helpers; it is not required by the core package or MCP server.
 
-> Preparing 0.3.0 for release. See [installation](#installation), [10 examples](examples/README.md), [changes](CHANGELOG.md), [contributing](CONTRIBUTING.md) and [private reporting](SECURITY.md).
+> [Download 0.3.0](https://github.com/liz7up/harmony-use/releases/tag/v0.3.0). See [installation](#installation), [10 examples](examples/README.md), [changes](CHANGELOG.md), [contributing](CONTRIBUTING.md) and [private reporting](SECURITY.md).
 
 ## Phone demo
 
@@ -507,7 +507,7 @@ UTF-8 text entry through `uitest uiInput inputText` works for ArkUI text inputs,
 
 Our goal is to help developers, testers and AI agents complete real tasks reliably through the same Python, CLI and MCP actions. The core stays standard-library only. Socket transport and device management are already available.
 
-| Planned release | Priorities |
+| Release | Priorities |
 |---|---|
 | v0.3.0 · First public release | Verify window focus, improve errors, refresh element positions before clicking, test phone input, simplify setup and publish packages and examples. |
 | v0.4 · Semantic automation | Locators, automatic waiting, scrolling to elements, assertions and failure diagnostics. |

@@ -13,7 +13,7 @@
 
 本项目基于 OpenHarmony/HarmonyOS 自带开发者工具实现，**核心包与 MCP 服务器只依赖 Python 3.10+ 标准库**，没有必需的第三方 Python 运行时依赖。Pillow 是可选 `vision` 扩展，只用于视觉标号、裁剪和图像差异，不是必需项。
 
-> 正在准备发布 0.3.0。查看[安装说明](#安装)、[10 个示例](examples/README.md)、[更新记录](CHANGELOG.md)、[贡献指南](CONTRIBUTING.md)和[安全反馈](SECURITY.md)。
+> [下载 0.3.0](https://github.com/liz7up/harmony-use/releases/tag/v0.3.0)。查看[安装说明](#安装)、[10 个示例](examples/README.md)、[更新记录](CHANGELOG.md)、[贡献指南](CONTRIBUTING.md)和[安全反馈](SECURITY.md)。
 
 ## 手机真机演示
 
@@ -346,7 +346,7 @@ PYTHONPATH=src python3 scripts/diff_test_transport.py --target "$HARMONY_TARGET"
 
 我们希望开发者、测试工程师和 AI Agent 通过 SDK、CLI 和 MCP 使用同一套可靠的真机操作能力。核心包保持零必需第三方 Python 运行时依赖。HDC Socket 传输和设备管理已经可用。
 
-| 计划版本 | 优先工作 |
+| 版本 | 优先工作 |
 |---|---|
 | v0.3.0 首次公开发布 | 验证窗口焦点、改进错误提示、点击前重新定位元素、验证手机输入、简化安装与自检、发布软件包和示例。 |
 | v0.4 语义自动化 | 元素定位器、自动等待、滚动查找、断言和失败诊断。 |

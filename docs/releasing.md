@@ -24,5 +24,7 @@ Test each archive in a clean environment. Run `harmony-use doctor --target TARGE
 
 - Verify the intended public history and project ownership on GitHub and PyPI. Confirm the distribution name, project access and release version before uploading. Keep package credentials outside the repository.
 - Mark the change log with the actual release date, rebuild from the reviewed revision and verify CI. Tag that revision `v0.3.0`. Check repository visibility and all public links.
-- Publish only the reviewed wheel and sdist to PyPI. Test `uvx --from harmony-use==0.3.0 harmony-use --version` and `uvx --from harmony-use==0.3.0 harmony-use-mcp --version` outside the checkout.
-- Use [the draft release notes](release-0.3.0.md) for GitHub Release. Attach the same wheel, sdist and SHA256SUMS. Check the downloaded hashes, then update the roadmap and linked issues.
+- Use [the release notes](release-0.3.0.md) for the GitHub Release. Attach only the checked wheel, sdist and SHA256SUMS. Download all three from GitHub and verify their hashes.
+- In PyPI Trusted Publishing, select GitHub owner `liz7up`, repository `harmony-use`, workflow `publish.yml` and environment `pypi`. For the first upload, create a pending publisher under the PyPI account.
+- From the public checkout run `gh workflow run publish.yml --ref v0.3.0`. This workflow verifies the two release assets against SHA256SUMS and uploads those exact files. Compare the hashes in PyPI's version metadata to the GitHub downloads.
+- Test `uvx --from harmony-use==0.3.0 harmony-use --version` and `uvx --from harmony-use==0.3.0 harmony-use-mcp --version` outside the checkout. Update the roadmap and linked issues.

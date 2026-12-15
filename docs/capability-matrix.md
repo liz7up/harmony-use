@@ -56,6 +56,32 @@ the server run, the clipboard timestamp changed and the owner was `testserver`.
 Keep important clipboard contents elsewhere before L1 or L2. Tablet results
 are still pending.
 
+## v0.4.0 semantic acceptance (Helper 0.2.1 subset)
+
+On 2026-12-15, reproducible semantic acceptance ran on **HAD-W32 (PC)** and
+**SGT-AL10 (phone)** on OpenHarmony 7.0.0.130 (API 26) with Helper 0.2.1 across
+both **HDC `cli`** and **HDC `server`** transports (80 scored runs: 5 rounds × 4
+tasks per device/transport cell; `observe` + `wait_for`, `click` + `expect`,
+`fill` `"方案A12"` via `paste`, and `scroll_into_view` `PROBE_ITEM_22` via
+`wheel=60` on PC / `swipe=0.6` on phone after dismissing the soft keyboard):
+
+| Device | Transport | Observe+Wait | Click+Expect | Fill (`方案A12`) | Scroll (`PROBE_ITEM_22`) | Total |
+|---|---|---:|---:|---:|---:|---:|
+| HAD-W32 (PC) | `cli` | 5/5 (med 2.96s) | 5/5 (med 6.91s) | 5/5 (med 11.00s) | 5/5 (med 13.96s) | **20/20** |
+| HAD-W32 (PC) | `server` | 5/5 (med 2.33s) | 5/5 (med 6.00s) | 5/5 (med 8.85s) | 5/5 (med 11.87s) | **20/20** |
+| SGT-AL10 (Phone) | `cli` | 5/5 (med 3.84s) | 5/5 (med 8.67s) | 5/5 (med 14.60s) | 5/5 (med 18.08s) | **20/20** |
+| SGT-AL10 (Phone) | `server` | 5/5 (med 3.44s) | 5/5 (med 7.64s) | 5/5 (med 12.49s) | 5/5 (med 16.85s) | **20/20** |
+
+- **Overall**: **80/80** passed across all four cells; **0** false successes, **0** misclicks, **0** unintended retries, and **0** unflagged pending restores.
+- **CLI & MCP parity (`cli` on both devices)**: All four semantic tasks, `--dry-run` zero-write checks, CLI domain failures (`exit 1` with redacted `stdout` JSON and empty `stderr`), CLI usage errors (`exit 2`), MCP `32`/`40` tools, `isError=true` redaction, post-failure `ping`, and separate-process multi-device `--target` binding passed.
+- **Standalone real-device checks**:
+  - Stale `ref` rejection and Settings-overlay occlusion blocking (`occluded` on PC, `scope_not_ready` on phone) passed with zero dispatches.
+  - PC Chinese IME mangling of ASCII `huabc123` under `uitest` was caught (`echo_mismatch`, zero false success), while `paste` delivered `huabc123`, `中文替换99`, empty clear, and `paste_restore` (with a fresh local `text/plain` baseline, confirmed restored locally) cleanly.
+  - Phone `uitest` ASCII/Chinese, `paste` replace/clear, and idempotent `already_matched` zero-input passed.
+  - PC explicit `swipe=0.6` and bounded `max_steps_exhausted` exit on a missing list item (`PROBE_ITEM_999`) passed on both devices.
+
+> **Coverage boundary**: This acceptance measures the **Helper 0.2.1 semantic subset** only. System Settings navigation, cross-window switching, and tablet hardware remain outside this score.
+
 ## Notes on reading this matrix
 
 - A capability flipping ❌→✅ between builds is a **capability unlock**; the

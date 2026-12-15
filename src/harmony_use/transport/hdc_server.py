@@ -301,9 +301,20 @@ def collect_candidate_ports(
     return candidates
 
 
-def _recv_exact(sock: socket.socket, n: int) -> bytes:
+def _remaining_timeout(deadline: Optional[float]) -> Optional[float]:
+    if deadline is None:
+        return None
+    rem = deadline - time.monotonic()
+    if rem < 0.001:
+        raise socket.timeout("deadline expired")
+    return rem
+
+
+def _recv_exact(sock: socket.socket, n: int, deadline: Optional[float] = None) -> bytes:
     buf = bytearray()
     while len(buf) < n:
+        if deadline is not None:
+            sock.settimeout(_remaining_timeout(deadline))
         chunk = sock.recv(n - len(buf))
         if not chunk:
             break
@@ -311,12 +322,14 @@ def _recv_exact(sock: socket.socket, n: int) -> bytes:
     return bytes(buf)
 
 
-def _send_frame(sock: socket.socket, payload: bytes) -> None:
+def _send_frame(sock: socket.socket, payload: bytes, deadline: Optional[float] = None) -> None:
+    if deadline is not None:
+        sock.settimeout(_remaining_timeout(deadline))
     sock.sendall(struct.pack(">I", len(payload)) + payload)
 
 
-def _recv_frame(sock: socket.socket) -> Optional[bytes]:
-    header = _recv_exact(sock, 4)
+def _recv_frame(sock: socket.socket, deadline: Optional[float] = None) -> Optional[bytes]:
+    header = _recv_exact(sock, 4, deadline=deadline)
     if not header:
         return None
     if len(header) < 4:
@@ -326,7 +339,7 @@ def _recv_frame(sock: socket.socket) -> Optional[bytes]:
         raise TransportError(f"hdc frame length exceeds limit: {length}")
     if length == 0:
         return b""
-    payload = _recv_exact(sock, length)
+    payload = _recv_exact(sock, length, deadline=deadline)
     if len(payload) < length:
         raise TransportError(
             f"truncated hdc frame payload (got {len(payload)}/{length} bytes)"
@@ -373,6 +386,12 @@ def discover_hdc_server(
         if banner is not None:
             return cand_host, cand_port, banner
     tried = ", ".join(f"{h}:{p}" for h, p in candidates)
+    if explicit_port is not None:
+        raise TransportError(
+            f"no running hdc server found (tried: {tried}); explicit --server-port "
+            f"{explicit_port} failed and default ports (8710/18710) were not probed — "
+            "check that you did not pass the device --target port, or omit --server-port to auto-discover"
+        )
     raise TransportError(f"no running hdc server found (tried: {tried})")
 
 
@@ -418,17 +437,30 @@ class HdcServerTransport:
         self.host, self.port, self._banner = discover_hdc_server(
             host=chosen_host, explicit_port=port, timeout=connect_timeout
         )
-        self.target = validate_target(self._resolve_target(target))
+        self._target: Optional[str] = validate_target(target) if target else None
+
+    @property
+    def target(self) -> str:
+        if self._target is None:
+            self._target = validate_target(self._resolve_target(None))
+        return self._target
+
+    @target.setter
+    def target(self, value: Optional[str]) -> None:
+        self._target = validate_target(value) if value else None
 
     def _open_channel(
-        self, connect_key: str = "", timeout: float = 30.0
+        self, connect_key: str = "", timeout: float = 30.0, deadline: Optional[float] = None
     ) -> socket.socket:
-        sock = socket.create_connection(
-            (self.host, self.port), timeout=min(self.connect_timeout, timeout)
-        )
+        effective_deadline = deadline if deadline is not None else (time.monotonic() + float(timeout))
+        rem = _remaining_timeout(effective_deadline)
+        conn_timeout = min(self.connect_timeout, rem)
+        if conn_timeout < 0.001:
+            raise socket.timeout("deadline expired")
+        sock = socket.create_connection((self.host, self.port), timeout=conn_timeout)
         try:
-            sock.settimeout(min(self.connect_timeout, timeout))
-            handshake = _recv_frame(sock)
+            sock.settimeout(min(self.connect_timeout, _remaining_timeout(effective_deadline)))
+            handshake = _recv_frame(sock, deadline=effective_deadline)
             if (
                 not handshake
                 or len(handshake) < 12
@@ -442,8 +474,8 @@ class HdcServerTransport:
             if len(key_bytes) > 32:
                 raise ValidationError(f"connectKey exceeds 32 bytes: {connect_key!r}")
             reply = handshake[:12] + key_bytes.ljust(32, b"\x00")
-            _send_frame(sock, reply)
-            sock.settimeout(timeout)
+            _send_frame(sock, reply, deadline=effective_deadline)
+            sock.settimeout(_remaining_timeout(effective_deadline))
             return sock
         except Exception:
             try:
@@ -453,36 +485,53 @@ class HdcServerTransport:
             raise
 
     def _run_text_command(
-        self, command_text: str, *, connect_key: str, timeout: float
+        self,
+        command_text: str,
+        *,
+        connect_key: str,
+        timeout: float,
+        deadline: Optional[float] = None,
     ) -> CommandResult:
-        sock = self._open_channel(connect_key=connect_key, timeout=timeout)
+        effective_deadline = deadline if deadline is not None else (time.monotonic() + float(timeout))
+        sock = None
         try:
-            _send_frame(sock, command_text.encode("utf-8") + b"\x00")
+            sock = self._open_channel(
+                connect_key=connect_key, timeout=timeout, deadline=effective_deadline
+            )
+            _send_frame(sock, command_text.encode("utf-8") + b"\x00", deadline=effective_deadline)
             chunks = bytearray()
             while True:
-                frame = _recv_frame(sock)
+                frame = _recv_frame(sock, deadline=effective_deadline)
                 if frame is None:
                     break
                 chunks.extend(frame)
             text = normalize_text(bytes(chunks))
             return CommandResult(0, text, "")
         except socket.timeout as exc:
-            raise CommandExecutionError(
+            err = CommandExecutionError(
                 f"hdc server command timed out after {timeout}s",
                 command_text,
                 None,
-            ) from exc
+                timed_out=True,
+            )
+            if err.sensitive:
+                raise err from None
+            raise err from exc
         except (OSError, TransportError) as exc:
-            raise CommandExecutionError(
+            err = CommandExecutionError(
                 f"hdc server communication failed: {exc}",
                 command_text,
                 1,
-            ) from exc
+            )
+            if err.sensitive:
+                raise err from None
+            raise err from exc
         finally:
-            try:
-                sock.close()
-            except OSError:
-                pass
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
     def list_targets(self) -> list[str]:
         started = time.perf_counter()
@@ -527,19 +576,25 @@ class HdcServerTransport:
             return chosen
         return resolve_target_from_list(self.list_targets())
 
-    def _reconnect_once(self) -> None:
-        if ":" in self.target:
+    def _reconnect_once(self, timeout: float = 15.0) -> None:
+        if ":" in self.target and timeout >= 0.001:
+            capped = min(15.0, timeout)
             try:
                 self._run_text_command(
-                    f"tconn {self.target}", connect_key="", timeout=15.0
+                    f"tconn {self.target}",
+                    connect_key="",
+                    timeout=capped,
+                    deadline=time.monotonic() + capped,
                 )
             except Exception:
                 pass
 
-    def _invoke_shell(self, remote_cmd: str, timeout: float) -> CommandResult:
+    def _invoke_shell(
+        self, remote_cmd: str, timeout: float, deadline: Optional[float] = None
+    ) -> CommandResult:
         wrapped = wrap_shell_cmd_with_sentinel(remote_cmd)
         raw = self._run_text_command(
-            f'shell "{wrapped}"', connect_key=self.target, timeout=timeout
+            f'shell "{wrapped}"', connect_key=self.target, timeout=timeout, deadline=deadline
         )
         return parse_shell_result(raw)
 
@@ -583,9 +638,10 @@ class HdcServerTransport:
         retry_on_disconnect: bool = False,
     ) -> CommandResult:
         started = time.perf_counter()
+        deadline = time.monotonic() + float(timeout)
         reconnected = False
         try:
-            result = self._invoke_shell(cmd, timeout)
+            result = self._invoke_shell(cmd, timeout, deadline=deadline)
             # Only retry pre-dispatch target-not-found disconnects on read-only ops;
             # mid-flight errors after dispatch never retry and never fall back to CLI.
             if (
@@ -593,9 +649,19 @@ class HdcServerTransport:
                 and is_disconnect_failure(result, pre_dispatch_only=True)
                 and ":" in self.target
             ):
-                self._reconnect_once()
-                reconnected = True
-                result = self._invoke_shell(cmd, timeout)
+                rem = deadline - time.monotonic()
+                if rem >= 0.001:
+                    self._reconnect_once(timeout=rem)
+                    reconnected = True
+                    rem = deadline - time.monotonic()
+                    if rem < 0.001:
+                        raise CommandExecutionError(
+                            f"hdc server command timed out after {timeout}s",
+                            cmd,
+                            None,
+                            timed_out=True,
+                        )
+                    result = self._invoke_shell(cmd, timeout, deadline=deadline)
         except Exception as exc:
             emit_trace(
                 self.transport_kind,
@@ -642,10 +708,11 @@ class HdcServerTransport:
         cmd_str = _format_host_command(parts)
         connect_key = self.target if targeted else ""
         started = time.perf_counter()
+        deadline = time.monotonic() + float(timeout)
         reconnected = False
         try:
             result = self._run_text_command(
-                cmd_str, connect_key=connect_key, timeout=timeout
+                cmd_str, connect_key=connect_key, timeout=timeout, deadline=deadline
             )
             if (
                 retry_on_disconnect
@@ -653,11 +720,18 @@ class HdcServerTransport:
                 and is_disconnect_failure(result, pre_dispatch_only=True)
                 and ":" in self.target
             ):
-                self._reconnect_once()
-                reconnected = True
-                result = self._run_text_command(
-                    cmd_str, connect_key=connect_key, timeout=timeout
-                )
+                rem = deadline - time.monotonic()
+                if rem >= 0.001:
+                    self._reconnect_once(timeout=rem)
+                    reconnected = True
+                    rem = deadline - time.monotonic()
+                    if rem < 0.001:
+                        raise CommandExecutionError(
+                            f"hdc server command timed out after {timeout}s", cmd_str, None
+                        )
+                    result = self._run_text_command(
+                        cmd_str, connect_key=connect_key, timeout=timeout, deadline=deadline
+                    )
         except Exception as exc:
             emit_trace(
                 self.transport_kind,
@@ -690,8 +764,13 @@ class HdcServerTransport:
         return result
 
     def _recv_file_once(
-        self, remote_path: str, local_path: str, timeout: float
+        self,
+        remote_path: str,
+        local_path: str,
+        timeout: float,
+        deadline: Optional[float] = None,
     ) -> Optional[CommandResult]:
+        effective_deadline = deadline if deadline is not None else (time.monotonic() + float(timeout))
         cwd = os.getcwd()
         if not cwd.endswith(os.sep):
             cwd += os.sep
@@ -700,10 +779,13 @@ class HdcServerTransport:
             f'file recv remote -cwd "{cwd}" '
             f"{_quote_hdc_path(remote_path)} {_quote_hdc_path(abs_local)}"
         )
-        sock = self._open_channel(connect_key=self.target, timeout=timeout)
+        sock = None
         try:
-            _send_frame(sock, cmd_str.encode("utf-8") + b"\x00")
-            first = _recv_frame(sock)
+            sock = self._open_channel(
+                connect_key=self.target, timeout=timeout, deadline=effective_deadline
+            )
+            _send_frame(sock, cmd_str.encode("utf-8") + b"\x00", deadline=effective_deadline)
+            first = _recv_frame(sock, deadline=effective_deadline)
             if first is None:
                 raise CommandExecutionError(
                     "hdc file recv closed unexpectedly", f"recv {remote_path} {local_path}", 1
@@ -717,13 +799,14 @@ class HdcServerTransport:
             _send_frame(
                 sock,
                 struct.pack("<H", CMD_FILE_BEGIN) + b"\x05\x00\x00\x00\x00\x00\x00\x00",
+                deadline=effective_deadline,
             )
 
             received = 0
             saw_data_frame = False
             with open(abs_local, "wb") as out_file:
                 while True:
-                    frame = _recv_frame(sock)
+                    frame = _recv_frame(sock, deadline=effective_deadline)
                     if frame is None:
                         break
                     if len(frame) < 2:
@@ -780,9 +863,15 @@ class HdcServerTransport:
                     1,
                 )
 
-            _send_frame(sock, struct.pack("<H", CMD_FILE_FINISH) + b"\x01")
-            _recv_frame(sock)  # peer CMD_FILE_FINISH ack
-            _send_frame(sock, struct.pack("<H", CMD_KERNEL_CHANNEL_CLOSE) + b"\x01")
+            _send_frame(
+                sock, struct.pack("<H", CMD_FILE_FINISH) + b"\x01", deadline=effective_deadline
+            )
+            _recv_frame(sock, deadline=effective_deadline)  # peer CMD_FILE_FINISH ack
+            _send_frame(
+                sock,
+                struct.pack("<H", CMD_KERNEL_CHANNEL_CLOSE) + b"\x01",
+                deadline=effective_deadline,
+            )
             return None
         except socket.timeout as exc:
             raise CommandExecutionError(
@@ -797,10 +886,11 @@ class HdcServerTransport:
                 1,
             ) from exc
         finally:
-            try:
-                sock.close()
-            except OSError:
-                pass
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
     def recv_file(
         self,
@@ -811,18 +901,30 @@ class HdcServerTransport:
     ) -> None:
         validate_remote_path(remote_path)
         started = time.perf_counter()
+        deadline = time.monotonic() + float(timeout)
         reconnected = False
         try:
-            err = self._recv_file_once(remote_path, local_path, timeout)
+            err = self._recv_file_once(remote_path, local_path, timeout, deadline=deadline)
             if (
                 err is not None
                 and retry_on_disconnect
                 and is_disconnect_failure(err, pre_dispatch_only=True)
                 and ":" in self.target
             ):
-                self._reconnect_once()
-                reconnected = True
-                err = self._recv_file_once(remote_path, local_path, timeout)
+                rem = deadline - time.monotonic()
+                if rem >= 0.001:
+                    self._reconnect_once(timeout=rem)
+                    reconnected = True
+                    rem = deadline - time.monotonic()
+                    if rem < 0.001:
+                        raise CommandExecutionError(
+                            f"hdc file recv timed out after {timeout}s",
+                            f"recv {remote_path} {local_path}",
+                            None,
+                        )
+                    err = self._recv_file_once(
+                        remote_path, local_path, timeout, deadline=deadline
+                    )
         except Exception as exc:
             emit_trace(
                 self.transport_kind,
@@ -852,8 +954,13 @@ class HdcServerTransport:
             )
 
     def _send_file_once(
-        self, local_path: str, remote_path: str, timeout: float
+        self,
+        local_path: str,
+        remote_path: str,
+        timeout: float,
+        deadline: Optional[float] = None,
     ) -> Optional[CommandResult]:
+        effective_deadline = deadline if deadline is not None else (time.monotonic() + float(timeout))
         abs_local = os.path.abspath(local_path)
         if not os.path.isfile(abs_local):
             return CommandResult(
@@ -867,10 +974,13 @@ class HdcServerTransport:
             f'file send remote -cwd "{cwd}" '
             f"{_quote_hdc_path(abs_local)} {_quote_hdc_path(remote_path)}"
         )
-        sock = self._open_channel(connect_key=self.target, timeout=timeout)
+        sock = None
         try:
-            _send_frame(sock, cmd_str.encode("utf-8") + b"\x00")
-            first = _recv_frame(sock)
+            sock = self._open_channel(
+                connect_key=self.target, timeout=timeout, deadline=effective_deadline
+            )
+            _send_frame(sock, cmd_str.encode("utf-8") + b"\x00", deadline=effective_deadline)
+            first = _recv_frame(sock, deadline=effective_deadline)
             if first is None:
                 raise CommandExecutionError(
                     "hdc file send closed unexpectedly",
@@ -880,16 +990,22 @@ class HdcServerTransport:
             if len(first) < 2 or struct.unpack("<H", first[:2])[0] != CMD_FILE_INIT:
                 return CommandResult(1, normalize_text(first), "")
 
-            _send_frame(sock, struct.pack("<H", CMD_KERNEL_WAKEUP_SLAVETASK))
+            _send_frame(
+                sock, struct.pack("<H", CMD_KERNEL_WAKEUP_SLAVETASK), deadline=effective_deadline
+            )
             cfg_bytes = _encode_transfer_config(
                 file_size=file_size,
                 remote_path=remote_path,
                 optional_name=os.path.basename(abs_local),
                 client_cwd=cwd,
             )
-            _send_frame(sock, struct.pack("<H", CMD_FILE_CHECK) + cfg_bytes)
+            _send_frame(
+                sock,
+                struct.pack("<H", CMD_FILE_CHECK) + cfg_bytes,
+                deadline=effective_deadline,
+            )
 
-            begin = _recv_frame(sock)
+            begin = _recv_frame(sock, deadline=effective_deadline)
             if begin is None:
                 raise CommandExecutionError(
                     "hdc file send closed before CMD_FILE_BEGIN",
@@ -902,7 +1018,11 @@ class HdcServerTransport:
             with open(abs_local, "rb") as in_file:
                 if file_size == 0:
                     header = _encode_transfer_payload_header(0, 0, 0, 0)
-                    _send_frame(sock, struct.pack("<H", CMD_FILE_DATA) + header)
+                    _send_frame(
+                        sock,
+                        struct.pack("<H", CMD_FILE_DATA) + header,
+                        deadline=effective_deadline,
+                    )
                 else:
                     offset = 0
                     while offset < file_size:
@@ -913,11 +1033,13 @@ class HdcServerTransport:
                             offset, len(chunk), len(chunk), 0
                         )
                         _send_frame(
-                            sock, struct.pack("<H", CMD_FILE_DATA) + header + chunk
+                            sock,
+                            struct.pack("<H", CMD_FILE_DATA) + header + chunk,
+                            deadline=effective_deadline,
                         )
                         offset += len(chunk)
 
-            finish = _recv_frame(sock)
+            finish = _recv_frame(sock, deadline=effective_deadline)
             if finish is None:
                 raise CommandExecutionError(
                     "hdc file send closed before CMD_FILE_FINISH",
@@ -927,10 +1049,12 @@ class HdcServerTransport:
             if len(finish) < 2 or struct.unpack("<H", finish[:2])[0] != CMD_FILE_FINISH:
                 return CommandResult(1, normalize_text(finish), "")
 
-            _send_frame(sock, struct.pack("<H", CMD_FILE_FINISH) + b"\x00")
+            _send_frame(
+                sock, struct.pack("<H", CMD_FILE_FINISH) + b"\x00", deadline=effective_deadline
+            )
             tail_chunks = bytearray()
             while True:
-                frame = _recv_frame(sock)
+                frame = _recv_frame(sock, deadline=effective_deadline)
                 if frame is None:
                     break
                 tail_chunks.extend(frame)
@@ -952,10 +1076,11 @@ class HdcServerTransport:
                 1,
             ) from exc
         finally:
-            try:
-                sock.close()
-            except OSError:
-                pass
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
 
     def send_file(
         self,
@@ -966,18 +1091,30 @@ class HdcServerTransport:
     ) -> None:
         validate_remote_path(remote_path)
         started = time.perf_counter()
+        deadline = time.monotonic() + float(timeout)
         reconnected = False
         try:
-            err = self._send_file_once(local_path, remote_path, timeout)
+            err = self._send_file_once(local_path, remote_path, timeout, deadline=deadline)
             if (
                 err is not None
                 and retry_on_disconnect
                 and is_disconnect_failure(err, pre_dispatch_only=True)
                 and ":" in self.target
             ):
-                self._reconnect_once()
-                reconnected = True
-                err = self._send_file_once(local_path, remote_path, timeout)
+                rem = deadline - time.monotonic()
+                if rem >= 0.001:
+                    self._reconnect_once(timeout=rem)
+                    reconnected = True
+                    rem = deadline - time.monotonic()
+                    if rem < 0.001:
+                        raise CommandExecutionError(
+                            f"hdc file send timed out after {timeout}s",
+                            f"send {local_path} {remote_path}",
+                            None,
+                        )
+                    err = self._send_file_once(
+                        local_path, remote_path, timeout, deadline=deadline
+                    )
         except Exception as exc:
             emit_trace(
                 self.transport_kind,

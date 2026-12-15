@@ -258,3 +258,20 @@ class DoctorTests(unittest.TestCase):
         self.assertTrue(report["ok"])
         for name in ("ui_tree", "helper"):
             self.assertEqual(check(report, name)["status"], "warn")
+
+    def test_server_mode_distinguishes_unreachable_vs_zero_targets(self):
+        self.targets.side_effect = HarmonyUseError("no running hdc server")
+        unreachable = diagnose(transport="server")
+        self.assertFalse(unreachable["ok"])
+        self.assertEqual(check(unreachable, "hdc")["status"], "skip")
+        self.assertIn("unreachable", check(unreachable, "targets")["detail"].lower())
+        self.assertIn("--server-port", check(unreachable, "targets")["hint"])
+
+        self.targets.side_effect = None
+        self.targets.return_value = []
+        self.verbose.return_value = CommandResult(0, "[Empty]\n", "")
+        empty = diagnose(transport="server")
+        self.assertFalse(empty["ok"])
+        self.assertEqual(check(empty, "hdc")["status"], "skip")
+        self.assertIn("0 connected targets", check(empty, "targets")["detail"])
+        self.assertIn("connect", check(empty, "targets")["hint"])

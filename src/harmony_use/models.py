@@ -146,6 +146,13 @@ class UITree:
     window_bundle: str = ""
     display_id: int = 0
     raw_node_count: int = 0
+    total_elements: Optional[int] = None
+
+    @property
+    def truncated(self) -> bool:
+        return bool(
+            self.total_elements is not None and self.total_elements > len(self.elements)
+        )
 
     def get(self, ref: int) -> UIElement:
         for element in self.elements:
@@ -180,13 +187,30 @@ class UITree:
             result.append(element)
         return result
 
-    def to_compact_text(self, max_elements: int = 150) -> str:
+    def to_compact_text(self, max_elements: Optional[int] = 150) -> str:
         bundle = self.window_bundle or "unknown"
+        shown = self.elements if max_elements is None else self.elements[:max_elements]
+        total_compact = max(self.total_elements or 0, len(self.elements))
+        is_truncated = self.truncated or len(shown) < total_compact
+        trunc_tag = ", truncated" if is_truncated else ""
         lines = [
             f"Window: {bundle} (display {self.display_id}, "
-            f"{len(self.elements)}/{self.raw_node_count} nodes)"
+            f"{len(shown)}/{total_compact} compact, {self.raw_node_count} raw nodes{trunc_tag})"
         ]
-        for element in self.elements[:max_elements]:
+        distinct_scopes = {
+            (element.window_id, element.bundle_name)
+            for element in shown
+            if element.window_id or element.bundle_name
+        }
+        multi_window = len(distinct_scopes) > 1
+        current_scope = None
+        for element in shown:
+            if multi_window:
+                scope = (element.window_id, element.bundle_name)
+                if scope != current_scope:
+                    current_scope = scope
+                    scope_bundle = element.bundle_name or "unknown"
+                    lines.append(f"--- Window {element.window_id}: {scope_bundle} ---")
             parts = []
             if element.text:
                 parts.append(f"text={element.text!r}")
@@ -211,8 +235,11 @@ class UITree:
                 f"[{element.ref}] {element.element_type} "
                 f"({rect.x},{rect.y},{rect.width}x{rect.height}) {' '.join(parts)}".rstrip()
             )
-        if len(self.elements) > max_elements:
-            lines.append(f"... {len(self.elements) - max_elements} more elements")
+        if is_truncated:
+            lines.append(
+                f"... truncated at {len(shown)} of {total_compact} compact elements "
+                f"({self.raw_node_count} raw); raise --max-elements (or use 0 for unlimited)"
+            )
         return "\n".join(lines)
 
     def to_dict(self) -> dict:
@@ -221,6 +248,8 @@ class UITree:
             "window_bundle": self.window_bundle,
             "display_id": self.display_id,
             "raw_node_count": self.raw_node_count,
+            "total_elements": max(self.total_elements or 0, len(self.elements)),
+            "truncated": self.truncated,
         }
 
 

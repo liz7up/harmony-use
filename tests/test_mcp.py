@@ -48,7 +48,7 @@ class McpTests(unittest.TestCase):
         self.assertEqual(response["result"]["protocolVersion"], "2024-11-05")
         self.assertEqual(self.request("ping")["result"], {})
         tools = self.request("tools/list")["result"]["tools"]
-        self.assertEqual(len(tools), 26)
+        self.assertEqual(len(tools), 34)
         self.assertTrue(all("inputSchema" in tool for tool in tools))
 
     def test_notifications_return_none(self):
@@ -244,7 +244,7 @@ class McpTests(unittest.TestCase):
         tools = server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})[
             "result"
         ]["tools"]
-        self.assertEqual(len(tools), 26)
+        self.assertEqual(len(tools), 34)
         self.assertEqual(calls, [])
         server.handle(
             {
@@ -286,7 +286,7 @@ class McpTests(unittest.TestCase):
         self.assertIn("--allow-device-admin", res["content"][0]["text"])
         self.assertEqual(factory_called, [])
 
-        # Enabled: 34 tools and wireless connect works via global_command_runner with 0 devices
+        # Enabled: 42 tools and wireless connect works via global_command_runner with 0 devices
         global_calls = []
         admin_lazy = MCPServer(
             device_factory=lambda: factory_called.append(1) or HarmonyDevice(MockTransport(), SafetyConfig(allow_device_admin=True)),
@@ -294,7 +294,7 @@ class McpTests(unittest.TestCase):
             global_command_runner=lambda argv: global_calls.append(argv) or CommandResult(0, "Connect OK\n", ""),
         )
         tools = admin_lazy.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]
-        self.assertEqual(len(tools), 34)
+        self.assertEqual(len(tools), 42)
         self.assertEqual(factory_called, [])
 
         conn_res = admin_lazy.handle(
@@ -335,7 +335,7 @@ class McpTests(unittest.TestCase):
         self.assertEqual(len(responses), 3)
         self.assertEqual(responses[0]["error"]["code"], -32601)
         self.assertEqual(responses[1]["result"]["protocolVersion"], "2025-06-18")
-        self.assertEqual(len(responses[2]["result"]["tools"]), 26)
+        self.assertEqual(len(responses[2]["result"]["tools"]), 34)
 
     def test_manual_recovery_is_structured_tool_error(self):
         pending = ActionResult(False, "type_text", {"requires_user_action": True})
@@ -471,6 +471,101 @@ class McpTests(unittest.TestCase):
             self.assertTrue(safety.hitl_guard)
             self.assertTrue(safety.allow_device_admin)
             self.assertTrue(created["kwargs"]["allow_device_admin"])
+
+    def test_multi_device_list_select_isolation_and_disconnect_safety(self):
+        from harmony_use.models import SafetyConfig
+        from harmony_use.transport.base import CommandResult
+
+        pc_transport = MockTransport(target="pc:39609")
+        phone_transport = MockTransport(target="phone:36797")
+        orig_phone_shell = phone_transport.shell
+
+        def phone_shell(argv, **kwargs):
+            if argv[:2] == ["param", "get"] or (len(argv) >= 2 and "const.product.model" in " ".join(argv)):
+                return CommandResult(
+                    0,
+                    "const.product.model=SGT-AL10\n"
+                    "const.product.devicetype=phone\n"
+                    "const.ohos.fullname=OpenHarmony-7.0.0.130\n"
+                    "const.ohos.apiversion=26\n",
+                    "",
+                )
+            return orig_phone_shell(argv, **kwargs)
+
+        phone_transport.shell = phone_shell
+        targets_online = ["pc:39609", "phone:36797"]
+        created_devices = {}
+
+        def factory(target):
+            if target == "pc:39609":
+                dev = HarmonyDevice(pc_transport, SafetyConfig(hitl_guard=True))
+            elif target == "phone:36797":
+                dev = HarmonyDevice(phone_transport, SafetyConfig(hitl_guard=True))
+            else:
+                raise AssertionError(f"unexpected target {target}")
+            created_devices[target] = dev
+            return dev
+
+        multi = MCPServer(
+            device_factory=factory,
+            list_targets_fn=lambda: list(targets_online),
+        )
+
+        # 1. list_targets without and with include_info
+        lt = multi.handle({"id": 1, "method": "tools/call", "params": {"name": "list_targets", "arguments": {}}})["result"]
+        self.assertFalse(lt["isError"], lt)
+        self.assertEqual(json.loads(lt["content"][0]["text"]), {"targets": ["pc:39609", "phone:36797"], "selected_target": None})
+
+        # 2. Ambiguous multi-device call without target or select_target fails with actionable hint
+        amb = multi.handle({"id": 2, "method": "tools/call", "params": {"name": "get_device_info", "arguments": {}}})["result"]
+        self.assertTrue(amb["isError"])
+        amb_msg = amb["content"][0]["text"]
+        self.assertIn("list_targets", amb_msg)
+        self.assertIn("select_target", amb_msg)
+        self.assertIn("target=", amb_msg)
+
+        # 3. Validation rejects bad target values before any factory/list_targets I/O
+        for bad in ("-bad", "", "   ", 123, True):
+            bad_res = multi.handle({"id": 3, "method": "tools/call", "params": {"name": "get_device_info", "arguments": {"target": bad}}})["result"]
+            self.assertTrue(bad_res["isError"], bad)
+        self.assertEqual(created_devices, {})
+
+        # 4. select_target rejects unknown target, accepts valid target
+        bad_sel = multi.handle({"id": 4, "method": "tools/call", "params": {"name": "select_target", "arguments": {"target": "missing:1"}}})["result"]
+        self.assertTrue(bad_sel["isError"])
+        sel = multi.handle({"id": 5, "method": "tools/call", "params": {"name": "select_target", "arguments": {"target": "pc:39609"}}})["result"]
+        self.assertFalse(sel["isError"], sel)
+        self.assertEqual(json.loads(sel["content"][0]["text"])["selected_target"], "pc:39609")
+
+        # 5. Session default goes to PC; explicit target="phone:36797" goes to phone without changing default
+        pc_info = multi.handle({"id": 6, "method": "tools/call", "params": {"name": "get_device_info", "arguments": {}}})["result"]
+        self.assertEqual(json.loads(pc_info["content"][0]["text"])["device"]["model"], "HAD-W32")
+
+        ph_info = multi.handle({"id": 7, "method": "tools/call", "params": {"name": "get_device_info", "arguments": {"target": "phone:36797"}}})["result"]
+        self.assertEqual(json.loads(ph_info["content"][0]["text"])["device"]["model"], "SGT-AL10")
+
+        # Session default is still pc:39609
+        lt_info = multi.handle({"id": 8, "method": "tools/call", "params": {"name": "list_targets", "arguments": {"include_info": True}}})["result"]
+        lt_payload = json.loads(lt_info["content"][0]["text"])
+        self.assertEqual(lt_payload["selected_target"], "pc:39609")
+        self.assertEqual([d["model"] for d in lt_payload["devices"]], ["HAD-W32", "SGT-AL10"])
+
+        # 6. Alternating get_ui_tree / screenshot keeps _last_ui_tree, _last_mappers, and guard baselines isolated
+        multi.handle({"id": 9, "method": "tools/call", "params": {"name": "get_ui_tree", "arguments": {"max_elements": 0, "merge_windows": False}}})
+        multi.handle({"id": 10, "method": "tools/call", "params": {"name": "get_ui_tree", "arguments": {"target": "phone:36797", "max_elements": 5}}})
+        self.assertIsNot(created_devices["pc:39609"]._last_ui_tree, created_devices["phone:36797"]._last_ui_tree)
+        self.assertIsNot(created_devices["pc:39609"].guard, created_devices["phone:36797"].guard)
+
+        # 7. Disconnected cached target fails explicitly and never replays onto the other device
+        pc_calls_before = len(pc_transport.calls)
+        with mock.patch.object(phone_transport, "shell", side_effect=CommandExecutionError("target not found", "cmd", 1)):
+            disc_res = multi.handle({"id": 11, "method": "tools/call", "params": {"name": "get_top_app", "arguments": {"target": "phone:36797"}}})["result"]
+        self.assertTrue(disc_res["isError"])
+        self.assertEqual(len(pc_transport.calls), pc_calls_before)
+
+        # 8. Fixed single-device MCPServer rejects mismatched explicit target
+        mismatch = self.request("tools/call", params={"name": "get_device_info", "arguments": {"target": "other:9999"}})["result"]
+        self.assertTrue(mismatch["isError"])
 
 
 if __name__ == "__main__":

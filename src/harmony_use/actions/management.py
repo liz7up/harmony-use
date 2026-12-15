@@ -3,6 +3,7 @@ from __future__ import annotations
 import shlex
 
 from harmony_use.errors import ValidationError
+from harmony_use.safety.guard import require_device_admin
 from harmony_use.transport.base import shell_readonly
 
 _HILOG_LEVELS = {
@@ -40,21 +41,25 @@ def disconnect_wireless_argv(addr: str) -> list[str]:
     return ["tconn", cleaned, "-remove"]
 
 
-def connect_wireless(transport, addr: str):
+def connect_wireless(transport, addr: str, *, guard=None):
+    require_device_admin(guard, "connect_wireless")
     return transport.host_command(connect_wireless_argv(addr), check=True)
 
 
-def disconnect_wireless(transport, addr: str):
+def disconnect_wireless(transport, addr: str, *, guard=None):
+    require_device_admin(guard, "disconnect_wireless")
     return transport.host_command(disconnect_wireless_argv(addr), check=True)
 
 
-def push_file(transport, local_path: str, remote_path: str):
+def push_file(transport, local_path: str, remote_path: str, *, guard=None):
+    require_device_admin(guard, "push_file")
     _validate_arg(local_path, "local_path", allow_spaces=True)
     _validate_arg(remote_path, "remote_path", allow_spaces=True)
     transport.send_file(local_path, remote_path, timeout=60.0)
 
 
-def pull_file(transport, remote_path: str, local_path: str):
+def pull_file(transport, remote_path: str, local_path: str, *, guard=None):
+    require_device_admin(guard, "pull_file")
     _validate_arg(remote_path, "remote_path", allow_spaces=True)
     _validate_arg(local_path, "local_path", allow_spaces=True)
     transport.recv_file(remote_path, local_path, timeout=60.0)
@@ -69,14 +74,16 @@ def list_port_forwards(transport) -> list[str]:
     ]
 
 
-def forward_port(transport, local: str, remote: str, reverse: bool = False):
+def forward_port(transport, local: str, remote: str, reverse: bool = False, *, guard=None):
+    require_device_admin(guard, "forward_port")
     local = _validate_arg(local, "local")
     remote = _validate_arg(remote, "remote")
     argv = ["rport", remote, local] if reverse else ["fport", local, remote]
     return transport.host_command(argv, check=True)
 
 
-def remove_port_forward(transport, local: str, remote: str):
+def remove_port_forward(transport, local: str, remote: str, *, guard=None):
+    require_device_admin(guard, "remove_port_forward")
     local = _validate_arg(local, "local")
     remote = _validate_arg(remote, "remote")
     return transport.host_command(["fport", "rm", local, remote], check=True)

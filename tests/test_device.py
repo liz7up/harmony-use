@@ -377,6 +377,88 @@ class DeviceTests(unittest.TestCase):
         self.assertFalse(by_name["apps"]["ok"])
         self.assertFalse(by_name["last_input_time"]["ok"])
 
+    def test_type_text_submit_settles_and_reports_honest_verification(self):
+        events = []
+        orig_type = self.transport.shell
+
+        def tracked_shell(argv, **kwargs):
+            events.append(list(argv))
+            return orig_type(argv, **kwargs)
+
+        self.transport.shell = tracked_shell
+        with mock.patch("harmony_use.device.time.sleep", side_effect=lambda s: events.append(["sleep", s])):
+            res = self.device.type_text("https://example.com", submit=True)
+        self.assertTrue(res.ok)
+        self.assertTrue(res.detail["submit"])
+        self.assertTrue(res.detail["submit_dispatched"])
+        self.assertFalse(res.detail["submit_verified"])
+        type_idx = next(i for i, e in enumerate(events) if e[:3] == ["uitest", "uiInput", "text"])
+        sleep_idx = next(i for i, e in enumerate(events) if e[0] == "sleep")
+        enter_idx = next(i for i, e in enumerate(events) if e[:2] == ["uinput", "-D"])
+        self.assertLess(type_idx, sleep_idx)
+        self.assertLess(sleep_idx, enter_idx)
+
+        dry = HarmonyDevice(MockTransport(), SafetyConfig(dry_run=True))
+        dry_res = dry.type_text("https://example.com", submit=True)
+        self.assertTrue(dry_res.detail["submit"])
+        self.assertFalse(dry_res.detail["submit_dispatched"])
+        self.assertFalse(dry_res.detail["submit_verified"])
+
+        no_submit = self.device.type_text("plain", submit=False)
+        self.assertNotIn("submit_verified", no_submit.detail)
+
+    def test_focus_occluded_hint_and_activate_recovery(self):
+        from harmony_use.models import ActionResult
+
+        with mock.patch(
+            "harmony_use.device.resolve_window_bundle",
+            return_value="com.example.video",
+        ):
+            with self.assertRaises(WindowFocusError) as ctx:
+                self.device.focus_window(115)
+        msg = str(ctx.exception)
+        self.assertIn("occluded by window 72", msg)
+        self.assertIn("harmony-use focus videoplayer0 --activate", msg)
+        self.assertIn("harmony-use launch com.example.video", msg)
+
+        focused_win = replace(self.device.windows()[1], focused=True)
+        with (
+            mock.patch.object(
+                self.device,
+                "windows",
+                side_effect=[self.device.windows(), [focused_win]],
+            ),
+            mock.patch(
+                "harmony_use.device.resolve_window_bundle",
+                return_value="com.example.video",
+            ),
+            mock.patch.object(
+                self.device,
+                "launch_app",
+                return_value=ActionResult(True, "launch_app", {"bundle": "com.example.video"}),
+            ) as launch_mock,
+            mock.patch("harmony_use.device.time.sleep"),
+        ):
+            res = self.device.focus_window("videoplayer0", activate=True)
+        launch_mock.assert_called_once_with("com.example.video")
+        self.assertTrue(res.ok)
+        self.assertTrue(res.detail["activated"])
+        self.assertTrue(res.detail["verified"])
+        self.assertEqual(res.detail["bundle"], "com.example.video")
+
+        dry = HarmonyDevice(MockTransport(), SafetyConfig(dry_run=True))
+        with (
+            mock.patch(
+                "harmony_use.device.resolve_window_bundle",
+                return_value="com.example.video",
+            ),
+            mock.patch.object(dry, "launch_app", wraps=dry.launch_app) as dry_launch,
+        ):
+            dry_res = dry.focus_window(115, activate=True)
+        dry_launch.assert_called_once_with("com.example.video")
+        self.assertTrue(dry_res.detail["dry_run"])
+        self.assertFalse(dry_res.detail["verified"])
+
 
 if __name__ == "__main__":
     unittest.main()

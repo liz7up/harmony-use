@@ -53,30 +53,18 @@ else:
 
 - `harmony-use devices --json`
 - `harmony-use info --json`
-- `harmony-use screenshot --out shot.jpeg`
-- `harmony-use ui-tree --max-elements 80`
+- `harmony-use screenshot --out shot.jpeg` (alias `--path`; downscaled to `--max-width 1280` unless `--full-res`; `click`/`tap`/`ui-tree` use physical display pixels)
+- `harmony-use ui-tree --max-elements 80` (`--max-elements 0` for unlimited; `--window <id|name>`; `--no-merge-windows`)
+- `harmony-use focus <window> [--activate]` (use `--activate` to launch/raise occluded windows)
 - `harmony-use windows --json`
 - `harmony-use click X Y [--button left|right|middle] [--clicks 1|2|3]`
-- `harmony-use click-element --text TEXT`
-- `harmony-use type TEXT [--at X Y] [--submit] [--mode auto|uitest|paste|paste_restore]`
-- `harmony-use key ctrl+shift+p`
-- `harmony-use scroll X Y --direction up --amount 3`
-- `harmony-use som --out annotated.jpeg`
-- `harmony-use zoom X Y WIDTH HEIGHT --coord-space physical --out crop.jpeg`
-- `harmony-use window-shot WINDOW --out window.jpeg`
-- `harmony-use clipboard-info --json`
-- `harmony-use hold-key shift --duration-ms 500`
-- `harmony-use launch BUNDLE [--ability ABILITY]`
-- `harmony-use stop BUNDLE`
-- `harmony-use top-app`
-- `harmony-use app-info BUNDLE`
-- `harmony-use status`
-- `harmony-use fport-ls --json`
-- `harmony-use hilog --tag TAG [--domain DOMAIN] [--level D|I|W|E|F] [--lines 200]`
-- `harmony-use --allow-device-admin connect HOST:PORT` / `disconnect HOST:PORT`
-- `harmony-use --allow-device-admin install PATH [--no-replace]` / `uninstall BUNDLE`
-- `harmony-use --allow-device-admin push LOCAL REMOTE` / `pull REMOTE LOCAL`
-- `harmony-use --allow-device-admin fport LOCAL REMOTE [--reverse]` / `fport-rm LOCAL REMOTE`
+- `harmony-use find --locator JSON [--limit 20] --json`
+- `harmony-use wait-for --locator JSON [--state present] [--value VAL] [--timeout 5] --json`
+- `harmony-use expect --locator JSON [--state present] [--value VAL] [--timeout 5] --json`
+- `harmony-use click-element (--ref REF | --text TEXT [--exact] | --locator JSON [--timeout 5])`
+- `harmony-use fill --locator JSON (--value STR | --value-stdin) [--mode auto|uitest|paste|paste_restore] --json`
+- `harmony-use scroll-into-view --locator JSON --container JSON [--direction down|up] [--method auto|wheel|swipe] --json`
+- `harmony-use observe [--bundle B] [--window W] [--include-screenshot --out shot.jpeg] --json`
 - `harmony-use probe [--level L0|L1|L2] [--save] [--diff OLD_JSON] [--report]`
 
 ## Capability probes
@@ -85,7 +73,7 @@ Device capabilities change across OpenHarmony builds; never assume documentation
 
 ## MCP tools
 
-When harmony-use is exposed as an MCP server, start it with `harmony-use-mcp` and optionally `--transport cli|auto|server`, `--server-port`, `--hitl-guard`, `--dry-run`, `--allow-device-admin`, `--target`, or `--hdc`; environment variables `HARMONY_TRANSPORT`, `HARMONY_HDC_SERVER_PORT`, `HARMONY_HITL_GUARD=1`, `HARMONY_DRY_RUN=1`, `HARMONY_ALLOW_DEVICE_ADMIN=1`, and `HARMONY_TRACE=1` are also honored. Default tools (26): `get_device_info`, `screenshot`, `get_ui_tree`, `click`, `click_element`, `mouse_move`, `drag`, `scroll`, `type_text`, `press_key`, `list_windows`, `focus_window`, `launch_app`, `stop_app`, `list_apps`, `wait`, `annotated_screenshot`, `zoom_screenshot`, `window_screenshot`, `wait_for_change`, `resume_hitl`, `get_top_app`, `get_app_info`, `list_port_forwards`, `get_system_status`, `get_hilog` (requires `tag` or `domain`, max 200 lines). Gated admin tools (+8, 34 total when `--allow-device-admin` / `HARMONY_ALLOW_DEVICE_ADMIN=1` is set): `connect_device`, `disconnect_device`, `install_app`, `uninstall_app`, `push_file`, `pull_file`, `forward_port`, `remove_port_forward`.
+When harmony-use is exposed as an MCP server, start it with `harmony-use-mcp` and optionally `--transport cli|auto|server`, `--server-port`, `--hitl-guard`, `--dry-run`, `--allow-device-admin`, `--target`, or `--hdc`; environment variables `HARMONY_TRANSPORT`, `HARMONY_HDC_SERVER_PORT`, `HARMONY_HITL_GUARD=1`, `HARMONY_DRY_RUN=1`, `HARMONY_ALLOW_DEVICE_ADMIN=1`, and `HARMONY_TRACE=1` are also honored. Default tools (34): `list_targets`, `select_target`, `get_device_info`, `screenshot`, `get_ui_tree`, `click`, `click_element`, `mouse_move`, `drag`, `scroll`, `type_text`, `press_key`, `list_windows`, `focus_window`, `launch_app`, `stop_app`, `list_apps`, `wait`, `annotated_screenshot`, `zoom_screenshot`, `window_screenshot`, `wait_for_change`, `resume_hitl`, `get_top_app`, `get_app_info`, `list_port_forwards`, `get_system_status`, `get_hilog` (requires `tag` or `domain`, max 200 lines), `find_elements`, `wait_for_element`, `expect_element`, `fill_element`, `scroll_into_view`, `observe`. Device-scoped tools accept optional `target` (isolating refs, mappers, and HITL baselines per device). Gated admin tools (+8, 42 total when `--allow-device-admin` / `HARMONY_ALLOW_DEVICE_ADMIN=1` is set): `connect_device`, `disconnect_device`, `install_app`, `uninstall_app`, `push_file`, `pull_file`, `forward_port`, `remove_port_forward`. Low-level `harmony_use.actions.apps` / `harmony_use.actions.management` admin functions also enforce `guard=` fail-closed.
 
 Always call `screenshot` before coordinate-based clicking when visual grounding is required. The returned metadata includes logical and physical dimensions plus the coordinate mapper. `get_ui_tree` defaults to compact text; use JSON format only when structured fields are necessary. `click` supports button names and click counts, and `type_text` supports screenshot-coordinate mapping plus `submit`.
 
@@ -98,7 +86,7 @@ Always call `screenshot` before coordinate-based clicking when visual grounding 
 - Use `wait_for_change` after an action instead of fixed sleeps when visual feedback is expected.
 - Explicit `paste` discovers the installed clipboard helper (0.2.1+ with `hilog` and `hidumper` access) for one call and overwrites the clipboard without restoring it. Unconfigured `auto` uses `uitest`. Setting `HARMONY_CLIPBOARD_HELPER=bundle/ability` opts all nonempty `auto` input into paste. Set it to `off` to disable discovery and environment-based paste. System `uitest inputText` can still overwrite the clipboard with Chinese input on some builds.
 - For explicit clipboard preservation on a PC, use `paste_restore` with the stock helper 0.2.0+ and a single local plain-text record. This changes focus. On `detail.clipboard=manual`, the tool reports `ok=false`, `detail.requires_user_action=true` (CLI exit 1, MCP `isError=true`). Stop automation, check the target and use **Restore clipboard** within two minutes. Do not repeat the paste or submit automatically.
-- MCP exposes 26 tools by default (34 with `--allow-device-admin`), including `annotated_screenshot`, `zoom_screenshot`, `window_screenshot`, `wait_for_change`, `resume_hitl`, and read-only device management tools.
+- MCP exposes 34 tools by default (42 with `--allow-device-admin`), including `list_targets`, `select_target`, per-call `target`, `find_elements`, `wait_for_element`, `expect_element`, `fill_element`, `scroll_into_view`, `observe`, `annotated_screenshot`, `zoom_screenshot`, `window_screenshot`, `wait_for_change`, `resume_hitl`, and read-only device management tools.
 
 ## Transport & tracing
 

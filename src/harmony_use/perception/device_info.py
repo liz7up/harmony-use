@@ -126,17 +126,25 @@ def parse_mmi_displays(text):
     return displays
 
 
-def list_displays(transport):
+def list_displays(transport, timeout=30.0):
     try:
         r = shell_readonly(
-            transport, ["hidumper", "-s", "DisplayManagerService", "-a", "-a"], check=False
+            transport,
+            ["hidumper", "-s", "DisplayManagerService", "-a", "-a"],
+            timeout=timeout,
+            check=False,
         )
         ds = parse_dms_displays(r.stdout)
         if ds:
             return ds
     except Exception:
         pass
-    r = shell_readonly(transport, ["hidumper", "-s", "MultimodalInput", "-a", "-c"], check=False)
+    r = shell_readonly(
+        transport,
+        ["hidumper", "-s", "MultimodalInput", "-a", "-c"],
+        timeout=timeout,
+        check=False,
+    )
     return parse_mmi_displays(r.stdout)
 
 
@@ -177,25 +185,32 @@ def parse_last_input_times(text):
     return out
 
 
-def get_last_input_time_us(transport, display_id=0):
-    r = shell_readonly(transport, ["hidumper", "-s", "MultimodalInput", "-a", "-L"], check=False)
+def get_last_input_time_us(transport, display_id=0, *, timeout=30.0):
+    r = shell_readonly(
+        transport, ["hidumper", "-s", "MultimodalInput", "-a", "-L"],
+        timeout=timeout, check=False,
+    )
     times = parse_last_input_times(r.stdout)
     return times.get(display_id, 0)
 
 
-def get_device_info(transport):
+def get_device_info(transport, timeout=30.0):
     results = shell_batch_readonly(
         transport,
         [
             device_props_script(),
             "hidumper -s DisplayManagerService -a -a",
         ],
+        timeout=timeout,
     )
     props = parse_device_props(results[0].stdout)
     ds = parse_dms_displays(results[1].stdout)
     if not ds:
         r = shell_readonly(
-            transport, ["hidumper", "-s", "MultimodalInput", "-a", "-c"], check=False
+            transport,
+            ["hidumper", "-s", "MultimodalInput", "-a", "-c"],
+            timeout=timeout,
+            check=False,
         )
         ds = parse_mmi_displays(r.stdout)
     return DeviceInfo(

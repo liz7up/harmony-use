@@ -422,6 +422,52 @@ class CliTests(unittest.TestCase):
             self.assertEqual(code, 0, out)
             self.assertEqual(global_mock.call_args.args[0], ["tconn", "192.0.2.5:5555", "-remove"])
 
+    def test_screenshot_path_alias_matches_out(self):
+        import os
+        import tempfile
+
+        device = HarmonyDevice(MockTransport())
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = os.path.join(tmp, "shot_alias.jpg")
+            with self.connect_mock(device):
+                code, out = self.run_cli(["screenshot", "--path", out_path, "--json"])
+            self.assertEqual(code, 0, out)
+            payload = json.loads(out)
+            self.assertEqual(payload["path"], out_path)
+            self.assertTrue(os.path.isfile(out_path))
+
+    def test_ui_tree_window_name_max_elements_zero_and_launch_hint(self):
+        transport = MockTransport()
+        device = HarmonyDevice(transport)
+        with self.connect_mock(device):
+            code, out = self.run_cli(["ui-tree", "--window", "videoplayer0", "--max-elements", "0", "--no-merge-windows"])
+            self.assertEqual(code, 0, out)
+            dump_cmd = next(c for c in transport.calls if c[:2] == ["uitest", "dumpLayout"])
+            self.assertIn("-w", dump_cmd)
+            self.assertEqual(dump_cmd[dump_cmd.index("-w") + 1], "115")
+            self.assertEqual(dump_cmd[dump_cmd.index("-m") + 1], "false")
+
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                code, _ = self.run_cli(["ui-tree", "--max-elements", "-1"])
+            self.assertEqual(code, 2)
+            self.assertIn("max_elements", err.getvalue())
+
+            with (
+                mock.patch.object(
+                    device,
+                    "launch_app",
+                    side_effect=CommandExecutionError("bm dump failed", "bm dump -n videoplayer0", 1),
+                ),
+                mock.patch(
+                    "harmony_use.perception.windows.resolve_window_bundle",
+                    return_value="com.example.video",
+                ),
+                contextlib.redirect_stderr(io.StringIO()) as err,
+            ):
+                code, _ = self.run_cli(["launch", "videoplayer0"])
+            self.assertEqual(code, 2)
+            self.assertIn("com.example.video", err.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

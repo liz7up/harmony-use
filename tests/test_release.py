@@ -66,3 +66,33 @@ class ReleaseTests(unittest.TestCase):
                     cli.main(["probe", "--report", *extra])
                 self.assertEqual(rc.exception.code, 2)
                 connect.assert_not_called()
+
+    def test_mcp_tool_counts_and_version_match_release(self):
+        self.assertEqual(__version__, "0.4.0")
+        self.assertEqual(len(server.MCPServer().tool_list()), 34)
+        self.assertEqual(len(server.MCPServer(allow_device_admin=True).tool_list()), 42)
+
+    def test_examples_dry_run_offline_without_subprocesses(self):
+        import pathlib
+        import runpy
+        import subprocess
+        import sys
+
+        examples_dir = pathlib.Path(__file__).resolve().parents[1] / "examples"
+        scripts = sorted(
+            p for p in examples_dir.glob("[a-z]*.py") if p.is_file()
+        )
+        self.assertEqual(len(scripts), 12)
+        for script in scripts:
+            with (
+                self.subTest(example=script.name),
+                patch.object(sys, "argv", [str(script), "--dry-run"]),
+                patch.object(subprocess, "run", side_effect=AssertionError("unexpected subprocess")),
+                patch.object(subprocess, "Popen", side_effect=AssertionError("unexpected Popen")),
+                patch("sys.path", [str(examples_dir), *sys.path]),
+                redirect_stdout(io.StringIO()),
+            ):
+                try:
+                    runpy.run_path(str(script), run_name="__main__")
+                except SystemExit as exc:
+                    self.assertIn(exc.code, (0, None))

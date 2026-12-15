@@ -9,9 +9,16 @@ import sys
 
 from harmony_use import __version__
 from harmony_use.device import connect
-from harmony_use.errors import CommandExecutionError
+from harmony_use.errors import (
+    CommandExecutionError,
+    SemanticError,
+    ValidationError,
+    redact_error_summary,
+)
 from harmony_use.models import ActionResult, SafetyConfig
 from harmony_use.safety.guard import SafetyGuard
+from harmony_use.semantic.locator import Locator, LocatorSpec
+from harmony_use.semantic.results import FailureCapture, SemanticReason
 
 
 def emit(obj, as_json=False):
@@ -46,15 +53,23 @@ def emit(obj, as_json=False):
 
 def _add_global_args(target_parser, suppress_defaults=False):
     default_none = argparse.SUPPRESS if suppress_defaults else None
-    default_display = argparse.SUPPRESS if suppress_defaults else 0
     default_false = argparse.SUPPRESS if suppress_defaults else False
-    target_parser.add_argument("--target", default=default_none)
-    target_parser.add_argument("--display", type=int, default=default_display)
+    target_parser.add_argument(
+        "--target",
+        default=default_none,
+        help="HDC device target serial or wireless <host:port>",
+    )
+    target_parser.add_argument("--display", type=int, default=default_none)
     target_parser.add_argument("--hdc", default=default_none)
     target_parser.add_argument(
         "--transport", choices=["cli", "auto", "server"], default=default_none
     )
-    target_parser.add_argument("--server-port", type=int, default=default_none)
+    target_parser.add_argument(
+        "--server-port",
+        type=int,
+        default=default_none,
+        help="Local HDC server TCP port (e.g. 8710 or 18710 on HarmonyOS PC; not the device --target port)",
+    )
     target_parser.add_argument("--json", action="store_true", default=default_false)
     target_parser.add_argument("--dry-run", action="store_true", default=default_false)
     target_parser.add_argument(
@@ -66,6 +81,77 @@ def _add_global_args(target_parser, suppress_defaults=False):
     target_parser.add_argument(
         "--allow-device-admin", action="store_true", default=default_false
     )
+
+
+def _add_failure_args(parser):
+    parser.add_argument("--failure-dir")
+    parser.add_argument("--save-failure-layout", action="store_true")
+    parser.add_argument("--save-failure-screenshot", action="store_true")
+
+
+def _parse_failure_capture(args):
+    failure_dir = getattr(args, "failure_dir", None)
+    save_layout = bool(getattr(args, "save_failure_layout", False))
+    save_screenshot = bool(getattr(args, "save_failure_screenshot", False))
+    if (save_layout or save_screenshot) and not failure_dir:
+        raise ValidationError(
+            "--save-failure-layout and --save-failure-screenshot require --failure-dir"
+        )
+    if failure_dir is not None:
+        return FailureCapture(
+            directory=failure_dir,
+            save_layout=save_layout,
+            save_screenshot=save_screenshot,
+        )
+    return None
+
+
+def _parse_locator_json(raw_json: str, cli_display: int | None) -> LocatorSpec:
+    try:
+        data = json.loads(raw_json)
+    except json.JSONDecodeError as exc:
+        raise ValidationError("invalid locator JSON") from exc
+    if not isinstance(data, dict):
+        raise ValidationError("locator must be a JSON object")
+    if cli_display is not None:
+        if "display_id" in data and data["display_id"] != cli_display:
+            raise ValidationError("conflicting --display and locator display_id")
+        data = {**data, "display_id": cli_display}
+    return LocatorSpec.from_dict(data)
+
+
+def _parse_condition_value(state: str, raw_value: str | None):
+    if raw_value is None:
+        return None
+    if state == "count":
+        if not raw_value.isascii() or not raw_value.isdecimal():
+            raise ValidationError("count value must be a non-negative integer")
+        return int(raw_value)
+    if state == "text_equals":
+        return raw_value
+    raise ValidationError(f"state {state!r} does not accept --value")
+
+
+def _resolve_window_arg(device, raw_window):
+    if raw_window is None:
+        return None
+    if isinstance(raw_window, int) and not isinstance(raw_window, bool):
+        return raw_window
+    text = str(raw_window).strip()
+    if text.lstrip("+-").isdigit():
+        return int(text)
+    return device._find_window(text).window_id
+
+
+def _read_stdin_fill_value() -> str:
+    raw_bytes = sys.stdin.buffer.read()
+    try:
+        text = raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError as exc:
+        raise ValidationError("invalid UTF-8 on stdin") from exc
+    if "\n" in text or "\r" in text:
+        raise ValidationError("fill does not support multiline values (CR/LF)")
+    return text
 
 
 def build_parser():
@@ -105,20 +191,49 @@ def build_parser():
     probe.add_argument("--diff", metavar="OLD_JSON", help="diff a fresh run against an archived report")
     probe.add_argument("--report", action="store_true", help="print a paste-ready community report")
 
-    shot = add_sub("screenshot", aliases=["shot"])
-    shot.add_argument("--out")
-    shot.add_argument("--max-width", type=int, default=1280)
-    shot.add_argument("--full-res", action="store_true")
+    shot = add_sub(
+        "screenshot",
+        aliases=["shot"],
+        help="Capture a JPEG screenshot (downscaled to --max-width 1280 unless --full-res; click/tap/ui-tree use physical_width x physical_height)",
+    )
+    shot.add_argument("--out", "--path", dest="out", help="Output JPEG file path")
+    shot.add_argument(
+        "--max-width",
+        type=int,
+        default=1280,
+        help="Max output width in pixels (default 1280; downscaled unless --full-res)",
+    )
+    shot.add_argument(
+        "--full-res",
+        action="store_true",
+        help="Save at full physical display resolution (matches click/tap/ui-tree coordinates)",
+    )
 
     tree = add_sub("ui-tree", aliases=["tree"])
-    tree.add_argument("--max-elements", type=int, default=200)
+    tree.add_argument(
+        "--max-elements",
+        type=int,
+        default=200,
+        help="Max compact elements to return (0 for unlimited; default 200)",
+    )
     tree.add_argument("--compact", action="store_true")
     tree.add_argument("--bundle")
-    tree.add_argument("--window", type=int)
+    tree.add_argument(
+        "--window",
+        default=None,
+        help="Window ID or name (e.g. 516 or maigit0)",
+    )
+    tree.add_argument("--merge-windows", dest="merge_windows", action="store_true", default=None)
+    tree.add_argument("--no-merge-windows", dest="merge_windows", action="store_false")
     tree.add_argument("--raw-out")
 
     focus = add_sub("focus")
     focus.add_argument("window", nargs="?")
+    focus.add_argument(
+        "--activate",
+        action="store_true",
+        help="If occluded, resolve the window's app bundle and launch/raise it to the foreground",
+    )
 
     apps = add_sub("apps")
     apps.add_argument("--keyword")
@@ -130,14 +245,20 @@ def build_parser():
     stop = add_sub("stop")
     stop.add_argument("bundle")
 
-    click = add_sub("click")
+    click = add_sub(
+        "click",
+        help="Click at physical display coordinates (physical_width x physical_height)",
+    )
     click.add_argument("x", type=int)
     click.add_argument("y", type=int)
     click.add_argument("--button", choices=["left", "right", "middle"], default="left")
     click.add_argument("--clicks", type=int, choices=[1, 2, 3], default=1)
 
     for name in ("hover", "tap"):
-        command = add_sub(name)
+        command = add_sub(
+            name,
+            help=f"{name.capitalize()} at physical display coordinates (physical_width x physical_height)",
+        )
         command.add_argument("x", type=int)
         command.add_argument("y", type=int)
 
@@ -149,7 +270,65 @@ def build_parser():
         help="Index in the current layout only. Across CLI calls prefer --text --exact.",
     )
     group.add_argument("--text")
+    group.add_argument("--locator", help="JSON LocatorSpec")
     element.add_argument("--exact", action="store_true")
+    element.add_argument("--timeout", type=float, default=None)
+    element.add_argument("--interval", type=float, default=None)
+    _add_failure_args(element)
+
+    find_cmd = add_sub("find")
+    find_cmd.add_argument("--locator", required=True, help="JSON LocatorSpec")
+    find_cmd.add_argument("--limit", type=int, default=20)
+    _add_failure_args(find_cmd)
+
+    for wname in ("wait-for", "expect"):
+        wcmd = add_sub(wname)
+        wcmd.add_argument("--locator", required=True, help="JSON LocatorSpec")
+        wcmd.add_argument("--state", default="present")
+        wcmd.add_argument("--value", default=None)
+        wcmd.add_argument("--timeout", type=float, default=5.0)
+        wcmd.add_argument("--interval", type=float, default=0.4)
+        _add_failure_args(wcmd)
+
+    fill_cmd = add_sub("fill")
+    fill_cmd.add_argument("--locator", required=True, help="JSON LocatorSpec")
+    val_group = fill_cmd.add_mutually_exclusive_group(required=True)
+    val_group.add_argument("--value")
+    val_group.add_argument("--value-stdin", action="store_true")
+    fill_cmd.add_argument(
+        "--mode",
+        choices=["auto", "uitest", "paste", "paste_restore"],
+        default="auto",
+    )
+    fill_cmd.add_argument("--timeout", type=float, default=10.0)
+    fill_cmd.add_argument("--interval", type=float, default=0.4)
+    _add_failure_args(fill_cmd)
+
+    scroll_into = add_sub("scroll-into-view")
+    scroll_into.add_argument("--locator", required=True, help="Target JSON LocatorSpec")
+    scroll_into.add_argument("--container", required=True, help="Container JSON LocatorSpec")
+    scroll_into.add_argument("--direction", choices=["up", "down"], default="down")
+    scroll_into.add_argument("--method", choices=["auto", "wheel", "swipe"], default="auto")
+    scroll_into.add_argument("--max-steps", type=int, default=8)
+    scroll_into.add_argument("--timeout", type=float, default=45.0)
+    scroll_into.add_argument("--wheel-amount", type=int, default=None)
+    scroll_into.add_argument("--swipe-ratio", type=float, default=None)
+    _add_failure_args(scroll_into)
+
+    obs = add_sub("observe")
+    obs.add_argument("--bundle")
+    obs.add_argument(
+        "--window",
+        default=None,
+        help="Window ID or name (e.g. 516 or maigit0)",
+    )
+    obs.add_argument("--merge-windows", dest="merge_windows", action="store_true", default=None)
+    obs.add_argument("--no-merge-windows", dest="merge_windows", action="store_false")
+    obs.add_argument("--max-elements", type=int, default=150)
+    obs.add_argument("--include-screenshot", action="store_true")
+    obs.add_argument("--out")
+    obs.add_argument("--max-width", type=int, default=1280)
+    obs.add_argument("--timeout", type=float, default=15.0)
 
     drag = add_sub("drag")
     for name in ("x1", "y1", "x2", "y2"):
@@ -185,7 +364,11 @@ def build_parser():
     text.add_argument("--x", type=int)
     text.add_argument("--y", type=int)
     text.add_argument("--at", nargs=2, type=int, metavar=("X", "Y"))
-    text.add_argument("--submit", action="store_true")
+    text.add_argument(
+        "--submit",
+        action="store_true",
+        help="Wait briefly after typing/pasting and dispatch Enter best-effort without verifying navigation (submit_verified: false); use 'fill' + 'expect'/'wait-change' when verification is required.",
+    )
     text.add_argument(
         "--mode",
         choices=["auto", "uitest", "paste", "paste_restore"],
@@ -245,17 +428,21 @@ def build_parser():
     hilog.add_argument("--regex")
 
     annotated = add_sub("annotated-screenshot", aliases=["som"])
-    annotated.add_argument("--out")
+    annotated.add_argument("--out", "--path", dest="out", help="Output JPEG file path")
     annotated.add_argument("--max-width", type=int, default=1280)
     annotated.add_argument("--max-elements", type=int, default=80)
     annotated.add_argument("--only-interactive", action="store_true")
     annotated.add_argument("--bundle")
-    annotated.add_argument("--window", type=int)
+    annotated.add_argument(
+        "--window",
+        default=None,
+        help="Window ID or name (e.g. 516 or maigit0)",
+    )
 
     zoom = add_sub("zoom")
     for name in ("x", "y", "width", "height"):
         zoom.add_argument(name, type=int)
-    zoom.add_argument("--out")
+    zoom.add_argument("--out", "--path", dest="out", help="Output JPEG file path")
     zoom.add_argument(
         "--coord-space", choices=["physical", "screenshot"], default="screenshot"
     )
@@ -263,7 +450,7 @@ def build_parser():
 
     window_shot = add_sub("window-shot")
     window_shot.add_argument("window")
-    window_shot.add_argument("--out")
+    window_shot.add_argument("--out", "--path", dest="out", help="Output JPEG file path")
     window_shot.add_argument("--max-width", type=int, default=1280)
 
     wait_change = add_sub("wait-change")
@@ -303,22 +490,90 @@ def main(argv=None):
 
     if args.cmd == "mcp":
         from harmony_use.mcp.server import MCPServer
-        from harmony_use.transport import run_global_host_command
+        from harmony_use.transport import list_targets, run_global_host_command
 
+        default_target = (args.target or os.environ.get("HARMONY_TARGET") or "").strip() or None
         MCPServer(
-            device_factory=lambda: connect(
-                args.target, args.hdc, safety, **connect_kwargs
+            device_factory=lambda target=None: connect(
+                args.target if target is None else target,
+                args.hdc,
+                safety,
+                **connect_kwargs,
             ),
             allow_device_admin=safety.allow_device_admin,
             dry_run=safety.dry_run,
             global_command_runner=lambda cmd_argv: run_global_host_command(
                 cmd_argv, hdc_path=args.hdc, **connect_kwargs
             ),
+            default_target=default_target,
+            list_targets_fn=lambda: list_targets(args.hdc, **connect_kwargs),
         ).serve()
         return 0
 
     try:
         command = args.cmd
+        legacy_display = 0 if args.display is None else args.display
+        semantic_cmd = command in {
+            "find",
+            "wait-for",
+            "expect",
+            "fill",
+            "scroll-into-view",
+            "observe",
+        } or (command == "click-element" and args.locator is not None)
+
+        if command == "click-element" and args.locator is None:
+            if (
+                args.timeout is not None
+                or args.interval is not None
+                or args.failure_dir is not None
+                or args.save_failure_layout
+                or args.save_failure_screenshot
+            ):
+                raise ValidationError(
+                    "--timeout, --interval, and failure capture flags require --locator"
+                )
+        if command == "click-element" and args.locator is not None and args.exact:
+            raise ValidationError("--exact cannot be used with --locator")
+
+        # Pre-connect validation for semantic commands so invalid args never open HDC
+        parsed_spec = None
+        parsed_container = None
+        parsed_failure = None
+        parsed_value = None
+        if semantic_cmd and command != "observe":
+            parsed_failure = _parse_failure_capture(args)
+            parsed_spec = _parse_locator_json(args.locator, args.display)
+            if command in {"wait-for", "expect"}:
+                from harmony_use.semantic.results import (
+                    validate_state_and_value,
+                    validate_wait_args,
+                )
+
+                parsed_value = _parse_condition_value(args.state, args.value)
+                validate_state_and_value(args.state, parsed_value)
+                validate_wait_args(args.timeout, args.interval)
+            elif command == "fill":
+                parsed_value = (
+                    _read_stdin_fill_value() if args.value_stdin else args.value
+                )
+                if "\n" in parsed_value or "\r" in parsed_value:
+                    raise ValidationError("fill does not support multiline values (CR/LF)")
+            elif command == "scroll-into-view":
+                parsed_container = _parse_locator_json(args.container, args.display)
+                if (
+                    parsed_container.display_id != parsed_spec.display_id
+                    or parsed_container.bundle_name != parsed_spec.bundle_name
+                    or parsed_container.window_id != parsed_spec.window_id
+                    or parsed_container.merge_windows != parsed_spec.merge_windows
+                ):
+                    raise ValidationError("container and target must share the same scope")
+        elif command == "observe":
+            if bool(args.include_screenshot) != bool(args.out):
+                raise ValidationError(
+                    "--include-screenshot and --out must be provided together"
+                )
+
         if command == "doctor":
             from harmony_use.doctor import diagnose, format_report
 
@@ -327,7 +582,7 @@ def main(argv=None):
                 hdc_path=args.hdc,
                 transport=args.transport,
                 server_port=args.server_port,
-                display_id=args.display,
+                display_id=legacy_display,
             )
             emit(report if args.json else format_report(report), args.json)
             return 0 if report["ok"] else 1
@@ -389,7 +644,7 @@ def main(argv=None):
         elif command in {"screenshot", "shot"}:
             max_width = None if args.full_res else args.max_width
             shot = device.screenshot(
-                display_id=args.display, max_width=max_width, save_path=args.out
+                display_id=legacy_display, max_width=max_width, save_path=args.out
             )
             out = {
                 "path": shot.path,
@@ -400,16 +655,22 @@ def main(argv=None):
                 "bytes": len(shot.data),
             }
         elif command in {"ui-tree", "tree"}:
+            if args.max_elements < 0:
+                raise ValidationError(
+                    "max_elements must be a non-negative integer (0 for unlimited)"
+                )
+            limit = None if args.max_elements == 0 else args.max_elements
+            resolved_window = _resolve_window_arg(device, args.window)
+            merge_windows = True if args.merge_windows is None else args.merge_windows
             tree = device.ui_tree(
-                display_id=args.display,
+                display_id=legacy_display,
                 bundle_name=args.bundle,
-                window_id=args.window,
-                max_elements=args.max_elements,
+                window_id=resolved_window,
+                merge_windows=merge_windows,
+                max_elements=limit,
                 save_raw_path=args.raw_out,
             )
-            out = (
-                tree.to_dict() if args.json else tree.to_compact_text(args.max_elements)
-            )
+            out = tree.to_dict() if args.json else tree.to_compact_text(limit)
         elif command == "windows":
             out = [
                 window.to_dict() for window in device.windows(include_hidden=args.all)
@@ -419,14 +680,34 @@ def main(argv=None):
                 focused = device.focused_window()
                 out = focused.to_dict() if focused else None
             else:
-                out = device.focus_window(args.window).to_dict()
+                out = device.focus_window(args.window, activate=args.activate).to_dict()
         elif command == "cursor":
             cursor = device.cursor()
             out = cursor.__dict__ if cursor else None
         elif command == "apps":
             out = device.list_apps(args.keyword)
         elif command == "launch":
-            out = device.launch_app(args.bundle, args.ability).to_dict()
+            try:
+                out = device.launch_app(args.bundle, args.ability).to_dict()
+            except CommandExecutionError as exc:
+                if "." not in args.bundle:
+                    from harmony_use.perception.windows import resolve_window_bundle
+
+                    try:
+                        win = device._find_window(args.bundle, include_hidden=True)
+                        resolved_bundle = resolve_window_bundle(device.transport, win.pid)
+                    except Exception:
+                        resolved_bundle = None
+                    if resolved_bundle:
+                        raise CommandExecutionError(
+                            f"{exc}; hint: 'launch' expects a bundle name, not a window name "
+                            f"(window {win.name!r} -> {resolved_bundle!r}; try: harmony-use launch {resolved_bundle})",
+                            exc.command,
+                            exc.returncode,
+                            exc.stdout,
+                            exc.stderr,
+                        ) from exc
+                raise
         elif command == "stop":
             out = device.stop_app(args.bundle).to_dict()
         elif command == "click":
@@ -435,19 +716,83 @@ def main(argv=None):
                 args.y,
                 button=args.button,
                 clicks=args.clicks,
-                display_id=args.display,
+                display_id=legacy_display,
             ).to_dict()
         elif command == "hover":
-            out = device.hover(args.x, args.y, display_id=args.display).to_dict()
+            out = device.hover(args.x, args.y, display_id=legacy_display).to_dict()
         elif command == "tap":
-            out = device.tap(args.x, args.y, display_id=args.display).to_dict()
+            out = device.tap(args.x, args.y, display_id=legacy_display).to_dict()
         elif command == "click-element":
-            out = device.click_element(
-                ref=args.ref,
-                text=args.text,
-                exact=args.exact,
-                display_id=args.display,
+            if args.locator is not None:
+                loc = Locator(device, parsed_spec)
+                out = loc.click(
+                    timeout_s=5.0 if args.timeout is None else args.timeout,
+                    interval_s=0.4 if args.interval is None else args.interval,
+                    failure=parsed_failure,
+                ).to_dict()
+            else:
+                out = device.click_element(
+                    ref=args.ref,
+                    text=args.text,
+                    exact=args.exact,
+                    display_id=args.display,
+                ).to_dict()
+        elif command == "find":
+            out = Locator(device, parsed_spec).find(
+                limit=args.limit, failure=parsed_failure
             ).to_dict()
+        elif command == "wait-for":
+            out = Locator(device, parsed_spec).wait_for(
+                state=args.state,
+                value=parsed_value,
+                timeout_s=args.timeout,
+                interval_s=args.interval,
+                failure=parsed_failure,
+            ).to_dict()
+        elif command == "expect":
+            out = Locator(device, parsed_spec).expect(
+                state=args.state,
+                value=parsed_value,
+                timeout_s=args.timeout,
+                interval_s=args.interval,
+                failure=parsed_failure,
+            ).to_dict()
+        elif command == "fill":
+            out = Locator(device, parsed_spec).fill(
+                parsed_value,
+                mode=args.mode,
+                timeout_s=args.timeout,
+                interval_s=args.interval,
+                failure=parsed_failure,
+            ).to_dict()
+        elif command == "scroll-into-view":
+            out = Locator(device, parsed_spec).scroll_into_view(
+                container=Locator(device, parsed_container),
+                direction=args.direction,
+                method=args.method,
+                max_steps=args.max_steps,
+                timeout_s=args.timeout,
+                wheel_amount=args.wheel_amount,
+                swipe_ratio=args.swipe_ratio,
+                failure=parsed_failure,
+            ).to_dict()
+        elif command == "observe":
+            resolved_window = _resolve_window_arg(device, args.window)
+            obs_res = device.observe(
+                display_id=legacy_display,
+                bundle_name=args.bundle,
+                window_id=resolved_window,
+                merge_windows=args.merge_windows,
+                max_elements=args.max_elements,
+                include_screenshot=args.include_screenshot,
+                max_width=args.max_width,
+                timeout_s=args.timeout,
+            )
+            if args.include_screenshot and obs_res.screenshot is not None:
+                obs_res.screenshot.save(args.out)
+            out = obs_res.to_dict(include_elements=True)
+            if args.include_screenshot and obs_res.screenshot is not None:
+                out["screenshot_path"] = obs_res.screenshot.path
         elif command == "drag":
             out = device.drag(
                 args.x1,
@@ -455,7 +800,7 @@ def main(argv=None):
                 args.x2,
                 args.y2,
                 args.duration_ms,
-                args.display,
+                legacy_display,
             ).to_dict()
         elif command == "scroll":
             out = device.scroll(
@@ -463,7 +808,7 @@ def main(argv=None):
                 args.y,
                 args.direction,
                 args.amount,
-                args.display,
+                legacy_display,
                 method=args.method,
             ).to_dict()
         elif command == "swipe":
@@ -473,20 +818,21 @@ def main(argv=None):
                 args.x2,
                 args.y2,
                 args.velocity,
-                args.display,
+                legacy_display,
             ).to_dict()
         elif command == "key":
             keys = args.keys if len(args.keys) > 1 else args.keys[0]
-            out = device.press_key(keys, args.display).to_dict()
+            out = device.press_key(keys, legacy_display).to_dict()
 
         elif command in {"annotated-screenshot", "som"}:
+            resolved_window = _resolve_window_arg(device, args.window)
             annotated = device.annotated_screenshot(
-                display_id=args.display,
+                display_id=legacy_display,
                 max_width=args.max_width,
                 max_elements=args.max_elements,
                 only_interactive=args.only_interactive,
                 bundle_name=args.bundle,
-                window_id=args.window,
+                window_id=resolved_window,
                 save_path=args.out,
             )
             out = {
@@ -501,7 +847,7 @@ def main(argv=None):
                 args.y,
                 args.width,
                 args.height,
-                display_id=args.display,
+                display_id=legacy_display,
                 coord_space=args.coord_space,
                 max_width=args.max_width,
                 save_path=args.out,
@@ -531,14 +877,14 @@ def main(argv=None):
                 timeout_s=args.timeout,
                 interval_s=args.interval,
                 threshold=args.threshold,
-                display_id=args.display,
+                display_id=legacy_display,
             ).to_dict()
         elif command == "clipboard-info":
             out = device.clipboard_info().to_dict()
         elif command == "hold-key":
             keys = args.keys if len(args.keys) > 1 else args.keys[0]
             out = device.hold_key(
-                keys, duration_ms=args.duration_ms, display_id=args.display
+                keys, duration_ms=args.duration_ms, display_id=legacy_display
             ).to_dict()
         elif command == "type":
             x = args.x
@@ -546,7 +892,7 @@ def main(argv=None):
             if args.at:
                 x, y = args.at
             out = device.type_text(
-                args.text, x, y, args.display, submit=args.submit, mode=args.mode
+                args.text, x, y, legacy_display, submit=args.submit, mode=args.mode
             ).to_dict()
 
         elif command == "install":
@@ -592,7 +938,7 @@ def main(argv=None):
                 device,
                 max_level=args.level,
                 helper=args.helper,
-                display_id=args.display,
+                display_id=legacy_display,
             )
             saved_path = save_report(report) if args.save else None
             diff = diff_reports(ProbeReport.load(args.diff), report) if args.diff else None
@@ -616,14 +962,33 @@ def main(argv=None):
         else:
             raise RuntimeError(f"unknown command {command}")
 
-        emit(out, args.json or command in {"selftest", "devices"})
-        if command in {"selftest", "type"}:
+        emit(out, args.json or command in {"selftest", "devices"} or semantic_cmd)
+        if command in {"selftest", "type"} or semantic_cmd:
             return 0 if out["ok"] else 1
         return 0
+    except SemanticError as exc:
+        res = exc.result
+        if (
+            res.dispatch == "not_sent"
+            and getattr(res, "steps", 0) == 0
+            and not res.requires_user_action
+            and res.reason in {SemanticReason.TRANSPORT_ERROR.value, SemanticReason.INVALID_ARGUMENT.value}
+        ):
+            payload = {"error": str(exc), "type": type(exc).__name__, "reason": res.reason}
+            if args.json:
+                print(json.dumps(payload, ensure_ascii=False), file=sys.stderr)
+            else:
+                print(f"error: {str(exc)}", file=sys.stderr)
+            return 2
+        emit(res.to_dict(), True)
+        return 1
     except Exception as exc:
-        message = (
-            exc.diagnostic() if isinstance(exc, CommandExecutionError) else str(exc)
-        )
+        if "semantic_cmd" in locals() and semantic_cmd:
+            message = redact_error_summary(exc)
+        else:
+            message = (
+                exc.diagnostic() if isinstance(exc, CommandExecutionError) else str(exc)
+            )
         if args.json:
             print(
                 json.dumps(

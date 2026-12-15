@@ -31,7 +31,7 @@ class ExampleTransport:
     def list_targets(self):
         return [self.target]
 
-    def shell(self, argv, timeout=30.0, check=True):
+    def shell(self, argv, timeout=30.0, check=True, retry_on_disconnect=False):
         argv = [str(part) for part in argv]
         self.calls.append(argv)
         if argv[0] == "echo":
@@ -63,22 +63,72 @@ class ExampleTransport:
             out = ""
         return CommandResult(0, out, "")
 
-    def recv_file(self, remote_path, local_path, timeout=30.0):
+    def recv_file(self, remote_path, local_path, timeout=30.0, retry_on_disconnect=True):
         if "hu_layout" in remote_path:
             button = {
-                "type": "Button",
-                "text": "Continue",
-                "id": "continue",
-                "bounds": "[100,100][300,180]",
-                "clickable": "true",
+                "attributes": {
+                    "type": "Button",
+                    "text": "Continue",
+                    "id": "continue",
+                    "bounds": "[100,100][300,180]",
+                    "clickable": "true",
+                    "enabled": "true",
+                    "visible": "true",
+                    "opacity": "1.000000",
+                    "accessibilityId": "10",
+                    "hashcode": "12:10",
+                    "hierarchy": "0/0/0",
+                },
+                "children": [],
+            }
+            field = {
+                "attributes": {
+                    "type": "TextInput",
+                    "text": "",
+                    "hint": "Search",
+                    "id": "search",
+                    "bounds": "[100,220][500,290]",
+                    "clickable": "true",
+                    "scrollable": "true",
+                    "enabled": "true",
+                    "visible": "true",
+                    "focused": "false",
+                    "opacity": "1.000000",
+                    "accessibilityId": "11",
+                    "hashcode": "12:11",
+                    "hierarchy": "0/0/1",
+                },
+                "children": [],
+            }
+            root = {
+                "attributes": {
+                    "type": "root",
+                    "bundleName": "com.example.demo",
+                    "hostWindowId": "12",
+                    "displayId": "0",
+                    "bounds": "[0,0][3120,2080]",
+                    "visible": "true",
+                    "enabled": "true",
+                },
+                "children": [button, field],
+            }
+            shell = {
+                "attributes": {
+                    "type": "",
+                    "bounds": "[0,0][0,0]",
+                    "opacity": "",
+                    "hostWindowId": "",
+                    "displayId": "",
+                },
+                "children": [root],
             }
             with open(local_path, "w", encoding="utf-8") as file:
-                json.dump({"attributes": button, "children": []}, file)
+                json.dump(shell, file)
             return
         with open(local_path, "wb") as file:
             file.write(PIXEL_JPEG)
 
-    def send_file(self, local_path, remote_path, timeout=30.0):
+    def send_file(self, local_path, remote_path, timeout=30.0, retry_on_disconnect=False):
         self.calls.append(["file", "send", local_path, remote_path])
 
 

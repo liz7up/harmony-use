@@ -13,7 +13,7 @@
 
 本项目基于 OpenHarmony/HarmonyOS 自带开发者工具实现，**核心包与 MCP 服务器只依赖 Python 3.10+ 标准库**，没有必需的第三方 Python 运行时依赖。Pillow 是可选 `vision` 扩展，只用于视觉标号、裁剪和图像差异，不是必需项。
 
-> [下载 0.3.0](https://github.com/liz7up/harmony-use/releases/tag/v0.3.0)。查看[安装说明](#安装)、[10 个示例](examples/README.md)、[更新记录](CHANGELOG.md)、[贡献指南](CONTRIBUTING.md)和[安全反馈](SECURITY.md)。
+> [下载 0.4.0](https://github.com/liz7up/harmony-use/releases/tag/v0.4.0)。查看[安装说明](#安装)、[12 个示例](examples/README.md)、[更新记录](CHANGELOG.md)、[贡献指南](CONTRIBUTING.md)和[安全反馈](SECURITY.md)。
 
 ## 手机真机演示
 
@@ -92,8 +92,9 @@ harmony-use doctor
 ```bash
 harmony-use devices --json
 harmony-use info --json
-harmony-use screenshot --out shot.jpeg --max-width 1280
-harmony-use ui-tree --max-elements 80
+harmony-use screenshot --out shot.jpeg --max-width 1280   # 默认缩放到 1280px 宽（--path 与 --out 等价）
+harmony-use ui-tree --max-elements 80                       # --max-elements 0 表示不截断
+harmony-use ui-tree --window browser0 --no-merge-windows    # --window 支持窗口 ID 或名称
 harmony-use ui-tree --json --raw-out raw-layout.json
 harmony-use screenshot --out full.jpeg --full-res
 harmony-use windows --json
@@ -128,8 +129,9 @@ harmony-use apps --keyword settings
 harmony-use launch com.example.app --ability com.example.app.MainAbility
 harmony-use stop com.example.app
 
-# 按窗口 ID 或精确窗口名聚焦
+# 按窗口 ID 或名称聚焦（被遮挡时可加 --activate 解析包名并拉起窗口）
 harmony-use focus 72
+harmony-use focus browser0 --activate
 
 # 只读设备诊断与查询
 harmony-use top-app
@@ -182,10 +184,48 @@ device.type_text("第一行\n第二行")
 
 ### 窗口聚焦、元素点击与滚动
 
-- `focus_window` 先检查标题栏点击点是否被其他应用窗口遮挡，最多点击一次，再核对目标屏幕的焦点。发现遮挡或无法确认焦点时抛出 `WindowFocusError`，CLI 非零退出，MCP 返回 `isError=true`。请先检查窗口，再发送按键。干跑中的模拟点击会标记 `verified=false`。
+- `focus_window` 先检查标题栏点击点是否被其他应用窗口遮挡，最多点击一次，再核对目标屏幕的焦点。发现遮挡或无法确认焦点时抛出 `WindowFocusError`，CLI 非零退出，MCP 返回 `isError=true`。若需自动拉起被遮挡窗口，可显式传入 `--activate`（CLI `focus <window> --activate`，MCP `activate=true`），从 `/proc/<pid>/cmdline` 解析包名后启动并验证焦点。干跑中的模拟点击会标记 `verified=false`。
+- `type --submit` 会在输入/粘贴后短暂等待并尽力发送 Enter，但**不验证**页面导航或提交是否生效（返回 `submit_verified: false`）；需要确认生效请使用 `Locator.fill` 配合 `expect` / `wait-change`。
+- 底层 `harmony_use.actions.apps` 与 `harmony_use.actions.management` 的管理函数（`install_app`、`uninstall_app`、`connect_wireless`、`disconnect_wireless`、`push_file`、`pull_file`、`forward_port`、`remove_port_forward`）默认 fail-closed 校验 `guard=`，未显式传入 `SafetyConfig(allow_device_admin=True)` 或已启用的 `SafetyGuard` 时会抛出 `BlockedActionError`。
 - `click_element` 每次点击前重新读取布局。文本和编号二选一。文本优先匹配唯一可点击项。使用最近一次 UI 树或标号截图中的编号时，会按窗口、应用、控件类型、ID 和标签重新定位。元素消失、身份变化或无法唯一识别时请重新观察界面。布局仍可能在读取和点击之间变化。
 - 同一 SDK 或 MCP 会话沿用最近观察的屏幕和查询条件。没有历史快照时，编号只表示当前布局中的序号。CLI 各次调用相互独立，跨命令操作建议使用 `harmony-use click-element --text "确定" --exact`。
 - PC 纵向滚轮的 `amount` 没有固定像素比例。ArkWeb 滚动过小时，可在目标区域聚焦后使用 `harmony-use key pagedown` 或 `pageup`。支持触摸的列表可用 `harmony-use scroll 640 700 --direction down --method swipe --amount 2`，SDK 和 MCP 使用 `method="swipe"`。该示例请求手指向上移动 200 个物理像素，请确保路径在列表内。内容实际移动距离由应用决定。
+
+## 语义定位与同屏组合观察（`observe`）
+
+v0.4.0 在 SDK、CLI 与 MCP 三端提供同一套惰性 `Locator` 查询与原子化 `observe` 能力：
+
+| 能力 | Python SDK | CLI（`--json`） | MCP 工具 |
+|---|---|---|---|
+| 同屏组合观察 | `device.observe(...)` | `harmony-use observe` | `observe` |
+| 查询控件 | `loc.find(...)` / `loc.count()` | `harmony-use find --locator JSON` | `find_elements` |
+| 等待与断言 | `loc.wait_for(...)` / `loc.expect(...)` | `harmony-use wait-for` / `expect` | `wait_for_element` / `expect_element` |
+| 核验点击 | `loc.click(...)` | `harmony-use click-element --locator JSON` | `click_element`（支持 `locator`） |
+| 整值填入 | `loc.fill(val, mode=...)` | `harmony-use fill --locator JSON` | `fill_element` |
+| 限定滚动查找 | `loc.scroll_into_view(container=...)` | `harmony-use scroll-into-view` | `scroll_into_view` |
+
+```python
+from harmony_use import connect
+
+device = connect()
+obs = device.observe(display_id=0, bundle_name="com.example.app", max_elements=150)
+scope = dict(display_id=0, bundle_name="com.example.app", window_id=obs.focused_window_ids[0])
+
+btn = device.locator(element_type="Button", text="继续", **scope)
+btn.wait_for(state="present", timeout_s=5.0)
+btn.click(timeout_s=5.0)
+btn.expect(state="text_equals", value="完成", timeout_s=5.0)
+
+field = device.locator(element_type="TextInput", hint="搜索", **scope)
+res = field.fill("方案A12", mode="paste", timeout_s=15.0)
+if res.requires_user_action:
+    raise RuntimeError(f"请停止自动化并人工处理: {res.reason}")
+```
+
+- **错误与退出码契约**：语义领域失败（`ok: false`）保留脱敏结构化结果——CLI 将 JSON 输出到 `stdout` 并退出 `1`（参数或传输错误写 `stderr` 并退出 `2`）；MCP 返回 `isError=true`，且失败后仍可正常响应 `ping`。
+- **人工恢复提示**：当 `requires_user_action` 为 `true`（如 `restore_pending` 或 `human_intervention`）时，必须立即停止自动化，不得自动重试。
+- **按需失败现场与清理**：默认关闭。仅在 SDK 传入 `FailureCapture(...)` 或 CLI 显式指定 `--failure-dir` / `--save-failure-layout` / `--save-failure-screenshot` 时落盘（`0o700` 目录、`0o600` 文件）。默认诊断、耗时追踪与白名单 `manifest.json` 不含查询值或输入文本；主动保存的布局与截图可能包含可见界面文字或像素，调试后请及时清理。MCP 禁止指定主机落盘路径。
+- **`observe` 范围与一致性**：仅当同屏前置/后置焦点与目标窗口校验一致时，才原子发布 `_last_ui_tree`、`_last_ui_scope` 与 `_last_mappers[display_id]`；校验失败或切窗时保留旧引用与坐标映射。注意一致性检查与附图可能包含目标范围之外的同屏内容，后续动作仍会按定位条件重新解析目标。
 
 ## 更多 CLI 命令
 
@@ -288,11 +328,28 @@ python3 -m harmony_use.mcp.server --target 127.0.0.1:5555
 }
 ```
 
+同时连接多台设备时，先用 `harmony-use devices --json` 查出目标 ID，再为客户端配置两个不同名称的 MCP 服务分别绑定 `--target`（建议先保留 `--dry-run` 核对型号）：
+
+```json
+{
+  "mcpServers": {
+    "harmony-pc": {
+      "command": "harmony-use-mcp",
+      "args": ["--dry-run", "--target", "PC_TARGET_ID"]
+    },
+    "harmony-phone": {
+      "command": "harmony-use-mcp",
+      "args": ["--dry-run", "--target", "PHONE_TARGET_ID"]
+    }
+  }
+}
+```
+
 Claude Code、Cursor、Devin、Cherry Studio 等支持 stdio MCP 的客户端均可按此方式配置。若从源码目录运行，请使用包装命令设置 `PYTHONPATH` 并选择正确的 Python 解释器。
 
 MCP 入口支持 `--target`、`--hdc`、`--transport cli|auto|server`、`--server-port`、`--dry-run`、`--allow-blocked-keys`、`--allow-device-admin`、`--hitl-guard`，也可以使用环境变量 `HARMONY_TRANSPORT=cli|auto|server`、`HARMONY_HDC_SERVER_PORT`、`HARMONY_DRY_RUN=1`、`HARMONY_ALLOW_BLOCKED_KEYS=1`、`HARMONY_ALLOW_DEVICE_ADMIN=1`、`HARMONY_HITL_GUARD=1`。
 
-MCP 默认提供 **26 个工具**：`get_device_info`、`screenshot`、`get_ui_tree`、`click`、`click_element`、`mouse_move`、`drag`、`scroll`、`type_text`、`press_key`、`list_windows`、`focus_window`、`launch_app`、`stop_app`、`list_apps`、`wait`、`annotated_screenshot`、`zoom_screenshot`、`window_screenshot`、`wait_for_change`、`resume_hitl`，以及 5 个只读设备管理工具 `get_top_app`、`get_app_info`、`list_port_forwards`、`get_system_status`、`get_hilog`（需指定 `tag` 或 `domain`，最多 200 行）。开启 `--allow-device-admin` / `HARMONY_ALLOW_DEVICE_ADMIN=1` 后额外暴露 8 个受控管理工具（共 **34 个**）：`connect_device`、`disconnect_device`、`install_app`、`uninstall_app`、`push_file`、`pull_file`、`forward_port`、`remove_port_forward`。
+MCP 默认提供 **34 个工具**：除原有的 `get_device_info`、`screenshot`、`get_ui_tree`、`click`、`click_element`（支持 `locator`）、`mouse_move`、`drag`、`scroll`、`type_text`、`press_key`、`list_windows`、`focus_window`、`launch_app`、`stop_app`、`list_apps`、`wait`、`annotated_screenshot`、`zoom_screenshot`、`window_screenshot`、`wait_for_change`、`resume_hitl`，以及 5 个只读设备管理工具 `get_top_app`、`get_app_info`、`list_port_forwards`、`get_system_status`、`get_hilog`（需指定 `tag` 或 `domain`，最多 200 行）外，v0.4 新增 2 个多设备管理与切换工具（`list_targets`、`select_target`）以及 6 个语义与组合观察工具（`find_elements`、`wait_for_element`、`expect_element`、`fill_element`、`scroll_into_view`、`observe`）。所有设备级工具均支持可选 `target` 参数，按 target 隔离 `ref`、坐标映射与 HITL 基线，断连设备绝不回退或重放到其他在线设备。开启 `--allow-device-admin` / `HARMONY_ALLOW_DEVICE_ADMIN=1` 后额外暴露 8 个受控管理工具（共 **42 个**）：`connect_device`、`disconnect_device`、`install_app`、`uninstall_app`、`push_file`、`pull_file`、`forward_port`、`remove_port_forward`。
 
 指针类工具默认使用 `coord_space="screenshot"`，也就是把最近一次缩放截图里的坐标映射回物理像素；尚未截图时退化为物理坐标。`click` 支持 `button=left|right|middle` 与 `clicks=1|2|3`；`type_text` 支持同样的截图坐标映射以及 `submit=true` 输入结束后回车。`get_ui_tree` 默认返回适合 LLM 的紧凑文本，可用 `format="json"` 获取结构化结果。
 
@@ -320,7 +377,7 @@ harmony_use/
 
 - `--transport cli`（当前默认）：通过子进程调用 `hdc` 可执行文件。
 - `--transport auto`：扫描候选本机 `hdc` server 端口（含鸿蒙 PC 上 `+10000` 偏移端口如 `18710`）并校验 `OHOS HDC` 横幅；**仅在连接/握手阶段**失败时回退到 `cli`，命令一旦发出绝不回退重跑。
-- `--transport server`：严格使用本机 `hdc` server socket，不可达时直接抛出 `TransportError`，绝不自行拉起 `hdc` server。
+- `--transport server`：严格使用本机 `hdc` server socket，不可达时直接抛出 `TransportError`，绝不自行拉起 `hdc` server。在无可用 `hdc` CLI 二进制的沙盒环境中，可在宿主机启动本地 TCP `hdc` 守护进程（`hdc -m -s ::ffff:127.0.0.1:8710`，鸿蒙 PC 上默认映射端口为 `18710`），再通过 `harmony-use --allow-device-admin --transport server connect <ip:port>` 连接目标设备（注意 `--server-port` 指的是本机 HDC server TCP 端口，而非设备的 `--target` 端口）。
 
 可通过 CLI/MCP 参数（`--transport`、`--server-port`）、Python `connect(..., transport="auto", server_port=...)` 或环境变量（`HARMONY_TRANSPORT=auto`、`HARMONY_HDC_SERVER_PORT`）切换。`harmony-use doctor`、`harmony-use selftest` 与 `harmony-use probe` 会报告当前生效的 `transport` 以及发生回退时的 `fallback_reason`。
 
@@ -340,7 +397,7 @@ PYTHONPATH=src python3 scripts/diff_test_transport.py --target "$HARMONY_TARGET"
 
 ## 文本输入边界
 
-`uitest uiInput inputText` 在 ArkUI 输入框中支持 UTF-8（包括已验证的中文场景），但不保证覆盖所有终端、Electron 或自定义输入控件。纯 Python `HdcServerTransport`（`--transport auto|server`）可直连运行中的本机 `hdc` server 避免逐条命令启动子进程；默认模式暂保持 `cli`，待充分验证后在 v0.3.1 切为默认 `auto`。
+`uitest uiInput inputText` 在 ArkUI 输入框中支持 UTF-8（包括已验证的中文场景），但不保证覆盖所有终端、Electron 或自定义输入控件。纯 Python `HdcServerTransport`（`--transport auto|server`）可直连运行中的本机 `hdc` server 避免逐条命令启动子进程；默认传输保持 `cli`。
 
 ## 路线图
 
@@ -349,7 +406,7 @@ PYTHONPATH=src python3 scripts/diff_test_transport.py --target "$HARMONY_TARGET"
 | 版本 | 优先工作 |
 |---|---|
 | v0.3.0 首次公开发布 | 验证窗口焦点、改进错误提示、点击前重新定位元素、验证手机输入、简化安装与自检、发布软件包和示例。 |
-| v0.4 语义自动化 | 元素定位器、自动等待、滚动查找、断言和失败诊断。 |
+| v0.4.0 语义定位与组合观察 | 惰性 `Locator`、自动等待与 `expect`、单次发送 `click`、整值回显校验 `fill`、限定容器 `scroll_into_view`、按需本地 `FailureCapture`、三端统一错误契约与同屏组合 `observe`。 |
 | v0.5 开发者工具 | 本地 Inspector、点选生成代码、录制和回放。 |
 | v0.6 AI Agent | 精简界面变化信息、错误恢复、人工接管和真机任务基准。 |
 

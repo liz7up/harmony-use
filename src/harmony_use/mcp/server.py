@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
+import math
 import os
 import sys
+import time
 
 from harmony_use import __version__
 from harmony_use.actions.management import (
@@ -16,10 +19,22 @@ from harmony_use.device import connect
 from harmony_use.errors import (
     BlockedActionError,
     CommandExecutionError,
+    DeviceNotFoundError,
     HumanInterventionError,
+    SemanticError,
+    ValidationError,
+    redact_error_summary,
 )
 from harmony_use.models import ActionResult, SafetyConfig
-from harmony_use.transport import run_global_host_command
+from harmony_use.semantic.locator import Locator, LocatorSpec
+from harmony_use.semantic.results import (
+    VALID_WAIT_STATES,
+    validate_finite_number,
+    validate_state_and_value,
+    validate_wait_args,
+)
+from harmony_use.transport import list_targets, run_global_host_command
+from harmony_use.transport.base import resolve_target_from_list, validate_target
 
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = {
@@ -28,6 +43,32 @@ SUPPORTED_PROTOCOL_VERSIONS = {
     "2025-03-26",
     "2024-11-05",
 }
+
+
+def _locator_schema(*, description: str = "Semantic LocatorSpec object"):
+    return {
+        "type": "object",
+        "description": description,
+        "properties": {
+            "text": {"type": "string", "description": "Non-empty text substring (or exact match when exact=true)"},
+            "resource_id": {"type": "string", "description": "Non-empty element resourceId"},
+            "element_type": {"type": "string", "description": "Non-empty ArkUI element type (e.g. Button, TextInput, List)"},
+            "description": {"type": "string", "description": "Non-empty accessibility description"},
+            "hint": {"type": "string", "description": "Non-empty input hint text"},
+            "clickable": {"type": "boolean", "description": "Filter by clickable attribute"},
+            "scrollable": {"type": "boolean", "description": "Filter by scrollable attribute"},
+            "exact": {"type": "boolean", "default": False, "description": "Require exact text equality (requires text)"},
+            "display_id": {"type": "integer", "minimum": 0, "default": 0, "description": "Target display ID (>= 0)"},
+            "bundle_name": {"type": "string", "description": "Restrict scope to application bundle name"},
+            "window_id": {"type": "integer", "minimum": 1, "description": "Restrict scope to positive WMS window ID"},
+            "merge_windows": {"type": "boolean", "description": "Whether dumpLayout merges multi-window trees (defaults false when bundle_name or window_id is set)"},
+        },
+        "additionalProperties": False,
+    }
+
+
+_LOCATOR_SCHEMA = _locator_schema()
+_CONTAINER_SCHEMA = _locator_schema(description="Scrollable container LocatorSpec object")
 
 
 def _schema(props=None, required=None):
@@ -49,6 +90,32 @@ CLICKS_SCHEMA = {"type": "integer", "enum": [1, 2, 3], "default": 1}
 
 TOOLS = [
     (
+        "list_targets",
+        "List connected HDC device targets and the current session default target",
+        _schema(
+            {
+                "include_info": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Also query device model/type/API info per target",
+                }
+            }
+        ),
+    ),
+    (
+        "select_target",
+        "Set the session default HDC target for subsequent device-scoped tool calls",
+        _schema(
+            {
+                "target": {
+                    "type": "string",
+                    "description": "HDC target serial or wireless <host:port> from list_targets",
+                }
+            },
+            ["target"],
+        ),
+    ),
+    (
         "get_device_info",
         "Get HarmonyOS device, display, focused-window, and cursor information",
         _schema(),
@@ -69,9 +136,18 @@ TOOLS = [
         _schema(
             {
                 "display_id": {"type": "integer", "default": 0},
-                "max_elements": {"type": "integer", "default": 200},
+                "max_elements": {
+                    "type": "integer",
+                    "default": 200,
+                    "description": "Max compact elements to return (0 for unlimited; default 200)",
+                },
                 "bundle_name": {"type": "string"},
                 "window_id": {"type": "integer"},
+                "merge_windows": {
+                    "type": "boolean",
+                    "default": True,
+                    "description": "Whether dumpLayout merges multi-window trees (default true)",
+                },
                 "format": {
                     "type": "string",
                     "enum": ["compact", "json"],
@@ -96,8 +172,8 @@ TOOLS = [
     (
         "click_element",
         (
-            "Click one element in a fresh layout. Supply text or a ref from the "
-            "latest get_ui_tree or annotated_screenshot on the same display."
+            "Click one element in a fresh layout. Supply locator, text, or a ref from the "
+            "latest get_ui_tree, observe, or annotated_screenshot on the same display."
         ),
         _schema(
             {
@@ -108,6 +184,9 @@ TOOLS = [
                     "type": "integer",
                     "description": "Defaults to the observed display",
                 },
+                "locator": _LOCATOR_SCHEMA,
+                "timeout_s": {"type": "number", "default": 5.0},
+                "interval_s": {"type": "number", "default": 0.4},
             }
         ),
     ),
@@ -172,7 +251,11 @@ TOOLS = [
                 "y": {"type": "integer"},
                 "display_id": {"type": "integer", "default": 0},
                 "coord_space": {"type": "string", "default": "screenshot"},
-                "submit": {"type": "boolean", "default": False},
+                "submit": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Wait briefly after typing/pasting and dispatch Enter best-effort without verifying navigation (submit_verified: false); use fill_element + expect_element/wait_for_change when verification is required.",
+                },
                 "mode": {
                     "type": "string",
                     "enum": ["auto", "uitest", "paste", "paste_restore"],
@@ -208,9 +291,19 @@ TOOLS = [
         "focus_window",
         (
             "Focus a window by ID, name or unique substring and verify focus. "
-            "Expose an occluded window before retrying."
+            "Set activate=true to launch/raise an occluded window's app bundle."
         ),
-        _schema({"window": {"type": ["string", "integer"]}}, ["window"]),
+        _schema(
+            {
+                "window": {"type": ["string", "integer"]},
+                "activate": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "If occluded, resolve the window's app bundle and launch/raise it",
+                },
+            },
+            ["window"],
+        ),
     ),
     (
         "launch_app",
@@ -371,7 +464,139 @@ TOOLS = [
         "Wait up to 30 seconds",
         _schema({"seconds": {"type": "number", "default": 1.0}}),
     ),
+    (
+        "find_elements",
+        "Query matching elements in a fresh layout without mutating refs",
+        _schema(
+            {
+                "locator": _LOCATOR_SCHEMA,
+                "limit": {"type": "integer", "default": 20},
+            },
+            ["locator"],
+        ),
+    ),
+    (
+        "wait_for_element",
+        "Wait until a locator satisfies a state condition",
+        _schema(
+            {
+                "locator": _LOCATOR_SCHEMA,
+                "state": {
+                    "type": "string",
+                    "enum": sorted(VALID_WAIT_STATES),
+                    "default": "present",
+                },
+                "value": {"type": ["string", "integer"]},
+                "timeout_s": {"type": "number", "default": 5.0},
+                "interval_s": {"type": "number", "default": 0.4},
+            },
+            ["locator"],
+        ),
+    ),
+    (
+        "expect_element",
+        "Assert that a locator satisfies a state condition within timeout",
+        _schema(
+            {
+                "locator": _LOCATOR_SCHEMA,
+                "state": {
+                    "type": "string",
+                    "enum": sorted(VALID_WAIT_STATES),
+                    "default": "present",
+                },
+                "value": {"type": ["string", "integer"]},
+                "timeout_s": {"type": "number", "default": 5.0},
+                "interval_s": {"type": "number", "default": 0.4},
+            },
+            ["locator"],
+        ),
+    ),
+    (
+        "fill_element",
+        "Fill a single-line plaintext input by locator and verify whole-value echo",
+        _schema(
+            {
+                "locator": _LOCATOR_SCHEMA,
+                "value": {"type": "string"},
+                "mode": {
+                    "type": "string",
+                    "enum": ["auto", "uitest", "paste", "paste_restore"],
+                    "default": "auto",
+                },
+                "timeout_s": {"type": "number", "default": 10.0},
+                "interval_s": {"type": "number", "default": 0.4},
+            },
+            ["locator", "value"],
+        ),
+    ),
+    (
+        "scroll_into_view",
+        "Scroll a container locator until the target locator is centered in view",
+        _schema(
+            {
+                "locator": _LOCATOR_SCHEMA,
+                "container": _CONTAINER_SCHEMA,
+                "direction": {
+                    "type": "string",
+                    "enum": ["up", "down"],
+                    "default": "down",
+                },
+                "method": {
+                    "type": "string",
+                    "enum": ["auto", "wheel", "swipe"],
+                    "default": "auto",
+                },
+                "max_steps": {"type": "integer", "default": 8},
+                "timeout_s": {"type": "number", "default": 45.0},
+                "wheel_amount": {"type": "integer"},
+                "swipe_ratio": {"type": "number"},
+            },
+            ["locator", "container"],
+        ),
+    ),
+    (
+        "observe",
+        (
+            "Capture same-display windows, UI tree, and optional screenshot consistently, "
+            "publishing refs and mapper atomically only on success."
+        ),
+        _schema(
+            {
+                "display_id": {"type": "integer", "default": 0},
+                "bundle_name": {"type": "string"},
+                "window_id": {"type": "integer"},
+                "merge_windows": {"type": "boolean"},
+                "max_elements": {"type": "integer", "default": 150},
+                "include_screenshot": {"type": "boolean", "default": False},
+                "max_width": {"type": "integer", "default": 1280},
+                "timeout_s": {"type": "number", "default": 15.0},
+                "format": {
+                    "type": "string",
+                    "enum": ["compact", "json"],
+                    "default": "compact",
+                },
+            }
+        ),
+    ),
 ]
+
+
+NON_TARGETED_TOOLS = frozenset(
+    {
+        "list_targets",
+        "select_target",
+        "connect_device",
+        "disconnect_device",
+        "wait",
+    }
+)
+
+for _tool_name, _, _tool_schema in TOOLS:
+    if _tool_name not in NON_TARGETED_TOOLS:
+        _tool_schema["properties"]["target"] = {
+            "type": "string",
+            "description": "Optional HDC target serial/address (overrides session default target)",
+        }
 
 
 _SCHEMAS = {name: schema for name, _, schema in TOOLS}
@@ -383,14 +608,152 @@ def _validate_arguments(name, arguments):
         raise ValueError(f"unknown tool: {name}")
     if not isinstance(arguments, dict):
         raise TypeError(f"arguments for tool {name!r} must be an object")
-    if name == "click_element" and ("ref" in arguments) == ("text" in arguments):
-        raise ValueError("click_element requires exactly one of ref or text")
     for key in schema["required"]:
         if key not in arguments or arguments[key] is None:
             raise ValueError(f"missing required argument {key!r} for tool {name!r}")
     for key in arguments:
         if key not in schema["properties"]:
             raise ValueError(f"unexpected argument {key!r} for tool {name!r}")
+
+    if "target" in arguments and arguments["target"] is not None:
+        raw_target = arguments["target"]
+        if isinstance(raw_target, bool) or not isinstance(raw_target, str):
+            raise ValidationError("target must be a non-empty string")
+        validate_target(raw_target)
+
+    if name == "list_targets":
+        include_info = arguments.get("include_info", False)
+        if not isinstance(include_info, bool):
+            raise ValidationError("include_info must be a boolean")
+    elif name == "get_ui_tree":
+        raw_limit = arguments.get("max_elements", 200)
+        if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 0:
+            raise ValidationError(
+                "max_elements must be a non-negative integer (0 for unlimited)"
+            )
+        merge_windows = arguments.get("merge_windows", True)
+        if not isinstance(merge_windows, bool):
+            raise ValidationError("merge_windows must be a boolean")
+    elif name == "focus_window":
+        activate = arguments.get("activate", False)
+        if not isinstance(activate, bool):
+            raise ValidationError("activate must be a boolean")
+    elif name == "wait":
+        seconds = arguments.get("seconds", 1.0)
+        validate_finite_number(
+            seconds, "seconds", minimum=0.0, maximum=30.0, allow_zero=True
+        )
+    elif name == "click_element":
+        selectors = [k for k in ("ref", "text", "locator") if arguments.get(k) is not None]
+        if len(selectors) != 1:
+            raise ValidationError("click_element requires exactly one of ref, text, or locator")
+        if "locator" in arguments and arguments["locator"] is not None:
+            if "exact" in arguments:
+                raise ValidationError("exact cannot be used with locator")
+            if "display_id" in arguments:
+                raise ValidationError("display_id cannot be used with locator")
+            LocatorSpec.from_dict(arguments["locator"])
+            validate_wait_args(
+                arguments.get("timeout_s", 5.0), arguments.get("interval_s", 0.4)
+            )
+        else:
+            if "timeout_s" in arguments or "interval_s" in arguments:
+                raise ValidationError("timeout_s and interval_s require locator")
+    elif name == "find_elements":
+        LocatorSpec.from_dict(arguments["locator"])
+        limit = arguments.get("limit", 20)
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+            raise ValidationError("limit must be a positive integer")
+    elif name in {"wait_for_element", "expect_element"}:
+        LocatorSpec.from_dict(arguments["locator"])
+        validate_state_and_value(arguments.get("state", "present"), arguments.get("value"))
+        validate_wait_args(
+            arguments.get("timeout_s", 5.0), arguments.get("interval_s", 0.4)
+        )
+    elif name == "fill_element":
+        LocatorSpec.from_dict(arguments["locator"])
+        val = arguments["value"]
+        if not isinstance(val, str):
+            raise ValidationError("value must be a string")
+        if "\n" in val or "\r" in val:
+            raise ValidationError("fill does not support multiline values (CR/LF)")
+        mode = arguments.get("mode", "auto")
+        if mode not in {"auto", "uitest", "paste", "paste_restore"}:
+            raise ValidationError("mode must be auto, uitest, paste, or paste_restore")
+        validate_wait_args(
+            arguments.get("timeout_s", 10.0), arguments.get("interval_s", 0.4)
+        )
+    elif name == "scroll_into_view":
+        target_spec = LocatorSpec.from_dict(arguments["locator"])
+        cont_spec = LocatorSpec.from_dict(arguments["container"])
+        if (
+            cont_spec.display_id != target_spec.display_id
+            or cont_spec.bundle_name != target_spec.bundle_name
+            or cont_spec.window_id != target_spec.window_id
+            or cont_spec.merge_windows != target_spec.merge_windows
+        ):
+            raise ValidationError("container and locator must share the same scope")
+        direction = arguments.get("direction", "down")
+        if direction not in {"up", "down"}:
+            raise ValidationError("direction must be up or down")
+        method = arguments.get("method", "auto")
+        if method not in {"auto", "wheel", "swipe"}:
+            raise ValidationError("method must be auto, wheel, or swipe")
+        max_steps = arguments.get("max_steps", 8)
+        if isinstance(max_steps, bool) or not isinstance(max_steps, int) or not (1 <= max_steps <= 50):
+            raise ValidationError("max_steps must be an integer between 1 and 50")
+        validate_finite_number(
+            arguments.get("timeout_s", 45.0),
+            "timeout_s",
+            minimum=0.0,
+            maximum=120.0,
+            allow_zero=False,
+        )
+        wheel_amount = arguments.get("wheel_amount")
+        swipe_ratio = arguments.get("swipe_ratio")
+        if wheel_amount is not None and swipe_ratio is not None:
+            raise ValidationError("wheel_amount and swipe_ratio are mutually exclusive")
+        if wheel_amount is not None:
+            if isinstance(wheel_amount, bool) or not isinstance(wheel_amount, int) or wheel_amount <= 0:
+                raise ValidationError("wheel_amount must be a positive integer")
+            if method == "swipe":
+                raise ValidationError("wheel_amount cannot be used with method='swipe'")
+        if swipe_ratio is not None:
+            sr = validate_finite_number(
+                swipe_ratio, "swipe_ratio", minimum=0.0, maximum=1.0, allow_zero=False
+            )
+            if sr >= 1.0:
+                raise ValidationError("swipe_ratio must be strictly less than 1.0")
+            if method == "wheel":
+                raise ValidationError("swipe_ratio cannot be used with method='wheel'")
+    elif name == "observe":
+        display_id = arguments.get("display_id", 0)
+        if isinstance(display_id, bool) or not isinstance(display_id, int) or display_id < 0:
+            raise ValidationError("display_id must be a non-negative integer")
+        window_id = arguments.get("window_id")
+        if window_id is not None and (
+            isinstance(window_id, bool) or not isinstance(window_id, int) or window_id <= 0
+        ):
+            raise ValidationError("window_id must be a positive integer")
+        max_elements = arguments.get("max_elements", 150)
+        if isinstance(max_elements, bool) or not isinstance(max_elements, int) or max_elements <= 0:
+            raise ValidationError("max_elements must be a positive integer")
+        max_width = arguments.get("max_width", 1280)
+        if isinstance(max_width, bool) or not isinstance(max_width, int) or max_width <= 0:
+            raise ValidationError("max_width must be a positive integer")
+        include_screenshot = arguments.get("include_screenshot", False)
+        if not isinstance(include_screenshot, bool):
+            raise ValidationError("include_screenshot must be a boolean")
+        fmt = arguments.get("format", "compact")
+        if fmt not in {"compact", "json"}:
+            raise ValidationError("format must be compact or json")
+        validate_finite_number(
+            arguments.get("timeout_s", 15.0),
+            "timeout_s",
+            minimum=0.0,
+            maximum=120.0,
+            allow_zero=False,
+        )
 
 
 def _json_default(obj):
@@ -437,8 +800,19 @@ ADMIN_TOOLS = frozenset(
 )
 
 
+def _factory_accepts_target(factory) -> bool:
+    try:
+        sig = inspect.signature(factory)
+    except (TypeError, ValueError):
+        return False
+    return any(
+        p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.VAR_POSITIONAL)
+        for p in sig.parameters.values()
+    )
+
+
 class MCPServer:
-    """MCP stdio server wrapping a lazily connected HarmonyDevice instance."""
+    """MCP stdio server managing per-target HarmonyDevice sessions."""
 
     def __init__(
         self,
@@ -447,9 +821,14 @@ class MCPServer:
         allow_device_admin=None,
         dry_run=False,
         global_command_runner=None,
+        default_target=None,
+        list_targets_fn=None,
     ):
         self._device = device
         self._device_factory = device_factory
+        self._factory_accepts_target = (
+            _factory_accepts_target(device_factory) if device_factory is not None else False
+        )
         if allow_device_admin is not None:
             self._allow_device_admin = bool(allow_device_admin)
         elif device is not None:
@@ -458,12 +837,69 @@ class MCPServer:
             self._allow_device_admin = False
         self._dry_run = bool(dry_run)
         self._global_command_runner = global_command_runner
+        self._selected_target = validate_target(default_target) if default_target else None
+        self._devices = {}
+        self._list_targets_fn = list_targets_fn
+        self._fixed_target = None
+        if device is not None:
+            fixed = getattr(getattr(device, "transport", None), "target", None)
+            if isinstance(fixed, str) and fixed:
+                self._fixed_target = fixed
+                self._devices[fixed] = device
 
-    def _get_device(self):
+    def _create_device(self, target=None):
+        if self._device_factory is None:
+            raise RuntimeError("no HarmonyOS device or device factory configured")
+        if target is None:
+            return self._device_factory()
+        if not self._factory_accepts_target:
+            raise ValidationError(
+                "this MCP server was configured with a single-device factory and cannot switch targets"
+            )
+        return self._device_factory(target)
+
+    def _get_device(self, target=None):
+        effective = target if target is not None else self._selected_target
+        if self._device is not None:
+            if (
+                effective is not None
+                and self._fixed_target is not None
+                and effective != self._fixed_target
+            ):
+                raise DeviceNotFoundError(
+                    f"target {effective!r} does not match this server's fixed device {self._fixed_target!r}"
+                )
+            return self._device
+
+        if effective is not None:
+            dev = self._devices.get(effective)
+            if dev is None:
+                dev = self._create_device(effective)
+                self._devices[effective] = dev
+            return dev
+
+        if self._list_targets_fn is not None:
+            targets = list(self._list_targets_fn())
+            if not targets:
+                raise DeviceNotFoundError(
+                    "no hdc target connected; connect a device and retry list_targets"
+                )
+            try:
+                chosen = resolve_target_from_list(targets)
+            except DeviceNotFoundError:
+                raise DeviceNotFoundError(
+                    f"multiple hdc targets available ({', '.join(targets)}); "
+                    "call list_targets / select_target, pass target=<id> on the tool call, "
+                    "or configure --target / HARMONY_TARGET"
+                ) from None
+            dev = self._devices.get(chosen)
+            if dev is None:
+                dev = self._create_device(chosen)
+                self._devices[chosen] = dev
+            return dev
+
         if self._device is None:
-            if self._device_factory is None:
-                raise RuntimeError("no HarmonyOS device or device factory configured")
-            self._device = self._device_factory()
+            self._device = self._create_device()
         return self._device
 
     @property
@@ -494,6 +930,62 @@ class MCPServer:
             )
         arguments = {} if args is None else args
         _validate_arguments(name, arguments)
+        if name == "list_targets":
+            if self._list_targets_fn is not None:
+                targets = list(self._list_targets_fn())
+            elif self._fixed_target is not None:
+                targets = [self._fixed_target]
+            else:
+                targets = sorted(self._devices.keys())
+            payload = {
+                "targets": targets,
+                "selected_target": self._selected_target,
+            }
+            if arguments.get("include_info", False):
+                devices = []
+                for t in targets:
+                    try:
+                        dev = self._get_device(target=t)
+                        info = dev.info(refresh=False)
+                        devices.append(
+                            {
+                                "target": t,
+                                "model": info.model,
+                                "device_type": info.device_type.value,
+                                "os_name": info.os_name,
+                                "api_version": info.api_version,
+                            }
+                        )
+                    except Exception as exc:
+                        devices.append({"target": t, "error": str(exc)})
+                payload["devices"] = devices
+            return [_text(payload)]
+        if name == "select_target":
+            chosen = validate_target(arguments["target"])
+            if (
+                self._device is not None
+                and self._fixed_target is not None
+                and chosen != self._fixed_target
+            ):
+                raise DeviceNotFoundError(
+                    f"target {chosen!r} does not match this server's fixed device {self._fixed_target!r}"
+                )
+            if self._list_targets_fn is not None:
+                available = list(self._list_targets_fn())
+                if chosen not in available:
+                    raise DeviceNotFoundError(
+                        f"target {chosen!r} is not connected; available targets: {available}"
+                    )
+            self._selected_target = chosen
+            return [_text({"selected_target": chosen})]
+        if name == "wait":
+            seconds = arguments.get("seconds", 1.0)
+            if self._device is not None:
+                return [_text(self._device.wait(seconds, max_seconds=30.0))]
+            if self._dry_run:
+                return [_text(ActionResult(True, "wait", {"seconds": seconds, "dry_run": True}))]
+            time.sleep(seconds)
+            return [_text(ActionResult(True, "wait", {"seconds": seconds}))]
         if (
             name in {"connect_device", "disconnect_device"}
             and self._device is None
@@ -507,7 +999,7 @@ class MCPServer:
             return self._run_wireless_global(
                 "disconnect_wireless", disconnect_wireless_argv(addr), addr
             )
-        device = self._get_device()
+        device = self._get_device(target=arguments.get("target"))
         if name == "get_device_info":
             cursor = device.cursor()
             focused = device.focused_window()
@@ -542,19 +1034,27 @@ class MCPServer:
                 {"type": "text", "text": json.dumps(metadata)},
             ]
         if name == "get_ui_tree":
+            raw_limit = arguments.get("max_elements", 200)
+            if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit < 0:
+                raise ValidationError(
+                    "max_elements must be a non-negative integer (0 for unlimited)"
+                )
+            limit = None if raw_limit == 0 else raw_limit
+            merge_windows = arguments.get("merge_windows", True)
+            if not isinstance(merge_windows, bool):
+                raise ValidationError("merge_windows must be a boolean")
             tree = device.ui_tree(
                 display_id=arguments.get("display_id", 0),
                 bundle_name=arguments.get("bundle_name"),
                 window_id=arguments.get("window_id"),
-                max_elements=arguments.get("max_elements", 200),
+                merge_windows=merge_windows,
+                max_elements=limit,
             )
             if arguments.get("format", "compact") == "compact":
                 return [
                     {
                         "type": "text",
-                        "text": tree.to_compact_text(
-                            arguments.get("max_elements", 200)
-                        ),
+                        "text": tree.to_compact_text(limit),
                     }
                 ]
             return [_text(tree)]
@@ -572,6 +1072,13 @@ class MCPServer:
                 )
             ]
         if name == "click_element":
+            if arguments.get("locator") is not None:
+                loc = Locator(device, LocatorSpec.from_dict(arguments["locator"]))
+                res = loc.click(
+                    timeout_s=arguments.get("timeout_s", 5.0),
+                    interval_s=arguments.get("interval_s", 0.4),
+                )
+                return [_text(res)]
             return [
                 _text(
                     device.click_element(
@@ -658,7 +1165,10 @@ class MCPServer:
                 )
             ]
         if name == "focus_window":
-            return [_text(device.focus_window(arguments["window"]))]
+            activate = arguments.get("activate", False)
+            if not isinstance(activate, bool):
+                raise ValidationError("activate must be a boolean")
+            return [_text(device.focus_window(arguments["window"], activate=activate))]
         if name == "launch_app":
             return [
                 _text(
@@ -787,8 +1297,72 @@ class MCPServer:
             return content
         if name == "resume_hitl":
             return [_text(device.resume_hitl(arguments.get("display_id", 0)))]
-        if name == "wait":
-            return [_text(device.wait(arguments.get("seconds", 1.0), max_seconds=30.0))]
+        if name == "find_elements":
+            loc = Locator(device, LocatorSpec.from_dict(arguments["locator"]))
+            return [_text(loc.find(limit=arguments.get("limit", 20)))]
+        if name == "wait_for_element":
+            loc = Locator(device, LocatorSpec.from_dict(arguments["locator"]))
+            res = loc.wait_for(
+                state=arguments.get("state", "present"),
+                value=arguments.get("value"),
+                timeout_s=arguments.get("timeout_s", 5.0),
+                interval_s=arguments.get("interval_s", 0.4),
+            )
+            if not res.ok:
+                raise SemanticError(res)
+            return [_text(res)]
+        if name == "expect_element":
+            loc = Locator(device, LocatorSpec.from_dict(arguments["locator"]))
+            res = loc.expect(
+                state=arguments.get("state", "present"),
+                value=arguments.get("value"),
+                timeout_s=arguments.get("timeout_s", 5.0),
+                interval_s=arguments.get("interval_s", 0.4),
+            )
+            return [_text(res)]
+        if name == "fill_element":
+            loc = Locator(device, LocatorSpec.from_dict(arguments["locator"]))
+            res = loc.fill(
+                arguments["value"],
+                mode=arguments.get("mode", "auto"),
+                timeout_s=arguments.get("timeout_s", 10.0),
+                interval_s=arguments.get("interval_s", 0.4),
+            )
+            if not res.ok:
+                raise SemanticError(res)
+            return [_text(res)]
+        if name == "scroll_into_view":
+            target_loc = Locator(device, LocatorSpec.from_dict(arguments["locator"]))
+            cont_loc = Locator(device, LocatorSpec.from_dict(arguments["container"]))
+            res = target_loc.scroll_into_view(
+                container=cont_loc,
+                direction=arguments.get("direction", "down"),
+                method=arguments.get("method", "auto"),
+                max_steps=arguments.get("max_steps", 8),
+                timeout_s=arguments.get("timeout_s", 45.0),
+                wheel_amount=arguments.get("wheel_amount"),
+                swipe_ratio=arguments.get("swipe_ratio"),
+            )
+            if not res.ok:
+                raise SemanticError(res)
+            return [_text(res)]
+        if name == "observe":
+            fmt = arguments.get("format", "compact")
+            obs_res = device.observe(
+                display_id=arguments.get("display_id", 0),
+                bundle_name=arguments.get("bundle_name"),
+                window_id=arguments.get("window_id"),
+                merge_windows=arguments.get("merge_windows"),
+                max_elements=arguments.get("max_elements", 150),
+                include_screenshot=arguments.get("include_screenshot", False),
+                max_width=arguments.get("max_width", 1280),
+                timeout_s=arguments.get("timeout_s", 15.0),
+            )
+            payload = obs_res.to_dict(include_elements=(fmt == "json"))
+            content = [_text(payload)]
+            if obs_res.screenshot is not None:
+                content.insert(0, _image(obs_res.screenshot))
+            return content
         raise ValueError(f"unknown tool: {name}")
 
     def handle(self, req):
@@ -830,12 +1404,43 @@ class MCPServer:
                     "id": request_id,
                     "result": {"content": content, "isError": False},
                 }
+            except SemanticError as exc:
+                return {
+                    "jsonrpc": "2.0",
+                    "id": request_id,
+                    "result": {
+                        "content": [_text(exc.result)],
+                        "isError": True,
+                    },
+                }
             except Exception as exc:
-                message = (
-                    exc.diagnostic()
-                    if isinstance(exc, CommandExecutionError)
-                    else str(exc)
-                )
+                tool_name = params.get("name")
+                if isinstance(exc, (ValueError, TypeError)):
+                    message = str(exc)
+                elif tool_name in {
+                    "find_elements",
+                    "wait_for_element",
+                    "expect_element",
+                    "fill_element",
+                    "scroll_into_view",
+                } or (
+                    tool_name == "click_element"
+                    and isinstance(params.get("arguments"), dict)
+                    and params["arguments"].get("locator") is not None
+                ):
+                    message = json.dumps(
+                        {
+                            "error": redact_error_summary(exc),
+                            "type": type(exc).__name__,
+                        },
+                        ensure_ascii=False,
+                    )
+                else:
+                    message = (
+                        exc.diagnostic()
+                        if isinstance(exc, CommandExecutionError)
+                        else str(exc)
+                    )
                 return {
                     "jsonrpc": "2.0",
                     "id": request_id,
@@ -881,10 +1486,17 @@ class MCPServer:
 def build_parser():
     parser = argparse.ArgumentParser(prog="harmony-use-mcp")
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument("--target")
+    parser.add_argument(
+        "--target",
+        help="HDC device target serial or wireless <host:port>",
+    )
     parser.add_argument("--hdc")
     parser.add_argument("--transport", choices=["cli", "auto", "server"])
-    parser.add_argument("--server-port", type=int)
+    parser.add_argument(
+        "--server-port",
+        type=int,
+        help="Local HDC server TCP port (e.g. 8710 or 18710 on HarmonyOS PC; not the device --target port)",
+    )
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--allow-blocked-keys", action="store_true")
     parser.add_argument("--allow-device-admin", action="store_true")
@@ -910,13 +1522,18 @@ def main(argv=None):
         connect_kwargs["transport"] = args.transport
     if args.server_port is not None:
         connect_kwargs["server_port"] = args.server_port
+    default_target = (args.target or os.environ.get("HARMONY_TARGET") or "").strip() or None
     MCPServer(
-        device_factory=lambda: connect(args.target, args.hdc, safety, **connect_kwargs),
+        device_factory=lambda target=None: connect(
+            args.target if target is None else target, args.hdc, safety, **connect_kwargs
+        ),
         allow_device_admin=safety.allow_device_admin,
         dry_run=safety.dry_run,
         global_command_runner=lambda cmd_argv: run_global_host_command(
             cmd_argv, hdc_path=args.hdc, **connect_kwargs
         ),
+        default_target=default_target,
+        list_targets_fn=lambda: list_targets(args.hdc, **connect_kwargs),
     ).serve()
     return 0
 

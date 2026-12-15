@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from harmony_use.errors import ValidationError
+from harmony_use.errors import CommandExecutionError, ValidationError
 
 from .keycodes import parse_key_combo
 
@@ -280,7 +280,11 @@ def type_text(transport, text, x=None, y=None, display_id=0):
                 focused = True
             else:
                 argv = ["uitest", "uiInput", "text", line, str(display_id)]
-            results.append(transport.shell(argv))
+            try:
+                results.append(transport.shell(argv))
+            except CommandExecutionError as exc:
+                exc.sensitive = True
+                raise
         elif not focused and x is not None and y is not None:
             results.append(tap(transport, x, y, display_id=display_id))
             focused = True

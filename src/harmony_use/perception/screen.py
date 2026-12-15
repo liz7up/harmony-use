@@ -8,6 +8,7 @@ import uuid
 
 from harmony_use.errors import CommandExecutionError
 from harmony_use.models import CoordinateMapper, Screenshot
+from harmony_use.transport.base import shell_readonly
 
 
 def compute_scaled_size(phys_w, phys_h, max_width=None, max_height=None):
@@ -30,6 +31,7 @@ def capture_screenshot(
     max_height=None,
     fmt="jpeg",
     save_path=None,
+    timeout=30.0,
 ):
     """Capture a screenshot to bytes, always removing temporary files."""
     if physical_size:
@@ -47,10 +49,10 @@ def capture_screenshot(
         if width and height and (width != phys_w or height != phys_h):
             argv += ["-w", str(width), "-h", str(height)]
         argv += ["-f", remote]
-        transport.shell(argv)
+        shell_readonly(transport, argv, timeout=timeout)
         fd, local = tempfile.mkstemp(prefix="hu_shot_", suffix="." + ext)
         os.close(fd)
-        transport.recv_file(remote, local)
+        transport.recv_file(remote, local, timeout=timeout)
         with open(local, "rb") as file:
             data = file.read()
         if not data:
@@ -76,7 +78,10 @@ def capture_screenshot(
             shot.save(save_path)
         return shot
     finally:
-        transport.shell(["rm", "-f", remote], check=False)
+        try:
+            transport.shell(["rm", "-f", remote], timeout=1.0, check=False)
+        except Exception:
+            pass
         if local:
             try:
                 os.unlink(local)

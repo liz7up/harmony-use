@@ -184,6 +184,39 @@ class PerceptionTests(unittest.TestCase):
         self.assertEqual(mapper.to_logical(1500, 1000), (750, 500))
         self.assertEqual(mapper.to_physical(9999, 9999), (2999, 1999))
 
+    def test_compact_text_truncation_header_and_multiwindow_grouping(self):
+        from harmony_use.models import Rect, UIElement
+        from harmony_use.perception.windows import resolve_window_bundle
+        from harmony_use.transport.base import CommandResult
+        from tests.mock_transport import MockTransport
+
+        single = [
+            UIElement(1, "Button", "OK", "", "", "", Rect(1, 1, 20, 20), True, False, False, True, False, False, False, False, bundle_name="com.app.a", window_id=10),
+            UIElement(2, "Button", "Cancel", "", "", "", Rect(30, 1, 20, 20), True, False, False, True, False, False, False, False, bundle_name="com.app.a", window_id=10),
+        ]
+        # Simulate dump_ui_tree already slicing elements to max_elements while preserving total_elements
+        sliced_tree = UITree(single[:1], window_bundle="com.app.a", raw_node_count=12, total_elements=2)
+        compact_single = sliced_tree.to_compact_text(1)
+        self.assertIn("1/2 compact, 12 raw nodes, truncated", compact_single)
+        self.assertIn("... truncated at 1 of 2 compact elements (12 raw); raise --max-elements (or use 0 for unlimited)", compact_single)
+        self.assertNotIn("--- Window", compact_single)
+
+        multi = [
+            UIElement(1, "Button", "A", "", "", "", Rect(1, 1, 20, 20), True, False, False, True, False, False, False, False, bundle_name="com.app.a", window_id=10),
+            UIElement(2, "Button", "B", "", "", "", Rect(30, 1, 20, 20), True, False, False, True, False, False, False, False, bundle_name="com.app.b", window_id=20),
+        ]
+        compact_multi = UITree(multi, window_bundle="", raw_node_count=20, total_elements=2).to_compact_text()
+        self.assertIn("--- Window 10: com.app.a ---", compact_multi)
+        self.assertIn("--- Window 20: com.app.b ---", compact_multi)
+        self.assertNotIn("truncated", compact_multi)
+
+        t = MockTransport()
+        t.shell = lambda argv, **kw: CommandResult(0, "com.huawei.hmos.browser:render \n", "")
+        self.assertEqual(resolve_window_bundle(t, 1234), "com.huawei.hmos.browser")
+        t.shell = lambda argv, **kw: CommandResult(0, "/system/bin/sh\n", "")
+        self.assertIsNone(resolve_window_bundle(t, 1234))
+        self.assertIsNone(resolve_window_bundle(t, 0))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -250,6 +250,14 @@ class HdcCliTransport:
         self.target = validate_target(self._resolve_target(target))
 
     def _run_local(self, argv, timeout=30.0):
+        if timeout is not None and timeout < 0.001:
+            cmd_str = " ".join(str(part) for part in argv[1:])
+            raise CommandExecutionError(
+                "hdc command timed out before dispatch",
+                cmd_str,
+                None,
+                timed_out=True,
+            )
         try:
             process = subprocess.run(
                 argv,
@@ -262,13 +270,18 @@ class HdcCliTransport:
                 timeout=timeout,
             )
         except subprocess.TimeoutExpired as exc:
-            raise CommandExecutionError(
+            cmd_str = " ".join(str(part) for part in argv[1:])
+            err = CommandExecutionError(
                 f"hdc command timed out after {timeout}s",
-                " ".join(str(part) for part in argv[1:]),
+                cmd_str,
                 None,
                 _decode_timeout_stream(exc.stdout),
                 _decode_timeout_stream(exc.stderr),
-            ) from exc
+                timed_out=True,
+            )
+            if err.sensitive:
+                raise err from None
+            raise err from exc
         return CommandResult(
             process.returncode, process.stdout or "", process.stderr or ""
         )
@@ -321,9 +334,12 @@ class HdcCliTransport:
         )
         return parse_shell_result(raw)
 
-    def _reconnect_once(self):
-        if ":" in self.target:
-            self._run_local([self.hdc_path, "tconn", self.target], timeout=15)
+    def _reconnect_once(self, timeout=15.0):
+        if ":" in self.target and timeout >= 0.001:
+            try:
+                self._run_local([self.hdc_path, "tconn", self.target], timeout=min(15.0, timeout))
+            except CommandExecutionError:
+                pass
 
     def shell(
         self,
@@ -365,17 +381,33 @@ class HdcCliTransport:
         retry_on_disconnect: bool = False,
     ):
         started = time.perf_counter()
+        deadline = time.monotonic() + float(timeout)
         reconnected = False
         try:
-            result = self._invoke_shell(cmd, timeout)
+            rem = deadline - time.monotonic()
+            if rem < 0.001:
+                raise CommandExecutionError(
+                    f"hdc command timed out after {timeout}s", cmd, None, timed_out=True
+                )
+            result = self._invoke_shell(cmd, rem)
             if (
                 retry_on_disconnect
                 and is_disconnect_failure(result)
                 and ":" in self.target
             ):
-                self._reconnect_once()
-                reconnected = True
-                result = self._invoke_shell(cmd, timeout)
+                rem = deadline - time.monotonic()
+                if rem >= 0.001:
+                    self._reconnect_once(timeout=rem)
+                    reconnected = True
+                    rem = deadline - time.monotonic()
+                    if rem < 0.001:
+                        raise CommandExecutionError(
+                            f"hdc command timed out after {timeout}s",
+                            cmd,
+                            None,
+                            timed_out=True,
+                        )
+                    result = self._invoke_shell(cmd, rem)
         except Exception as exc:
             emit_trace(
                 self.transport_kind,
@@ -426,18 +458,29 @@ class HdcCliTransport:
         )
         cmd_str = " ".join(parts)
         started = time.perf_counter()
+        deadline = time.monotonic() + float(timeout)
         reconnected = False
         try:
-            result = self._run_local(local_argv, timeout)
+            rem = deadline - time.monotonic()
+            if rem < 0.001:
+                raise CommandExecutionError(f"hdc command timed out after {timeout}s", cmd_str, None)
+            result = self._run_local(local_argv, rem)
             if (
                 retry_on_disconnect
                 and targeted
                 and is_disconnect_failure(result)
                 and ":" in self.target
             ):
-                self._reconnect_once()
-                reconnected = True
-                result = self._run_local(local_argv, timeout)
+                rem = deadline - time.monotonic()
+                if rem >= 0.001:
+                    self._reconnect_once(timeout=rem)
+                    reconnected = True
+                    rem = deadline - time.monotonic()
+                    if rem < 0.001:
+                        raise CommandExecutionError(
+                            f"hdc command timed out after {timeout}s", cmd_str, None
+                        )
+                    result = self._run_local(local_argv, rem)
         except Exception as exc:
             emit_trace(
                 self.transport_kind,
@@ -477,17 +520,36 @@ class HdcCliTransport:
             validate_remote_path(second)
         argv = [self.hdc_path, "-t", self.target, "file", direction, first, second]
         started = time.perf_counter()
+        deadline = time.monotonic() + float(timeout)
         reconnected = False
         try:
-            result = self._run_local(argv, timeout)
+            rem = deadline - time.monotonic()
+            if rem < 0.001:
+                raise CommandExecutionError(
+                    f"hdc file {direction} timed out after {timeout}s",
+                    " ".join(argv[4:]),
+                    None,
+                    timed_out=True,
+                )
+            result = self._run_local(argv, rem)
             if (
                 retry_on_disconnect
                 and is_disconnect_failure(result)
                 and ":" in self.target
             ):
-                self._reconnect_once()
-                reconnected = True
-                result = self._run_local(argv, timeout)
+                rem = deadline - time.monotonic()
+                if rem >= 0.001:
+                    self._reconnect_once(timeout=rem)
+                    reconnected = True
+                    rem = deadline - time.monotonic()
+                    if rem < 0.001:
+                        raise CommandExecutionError(
+                            f"hdc file {direction} timed out after {timeout}s",
+                            " ".join(argv[4:]),
+                            None,
+                            timed_out=True,
+                        )
+                    result = self._run_local(argv, rem)
         except Exception as exc:
             emit_trace(
                 self.transport_kind,

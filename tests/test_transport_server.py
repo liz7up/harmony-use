@@ -422,6 +422,34 @@ class HdcServerTransportTests(unittest.TestCase):
         self.assertEqual((results[0].returncode, results[0].stdout), (0, "first\n"))
         self.assertEqual((results[1].returncode, results[1].stdout), (3, "second_err\n"))
 
+    def test_lazy_target_resolution_and_explicit_server_port_error(self):
+        empty_srv = FakeHdcServer(targets=())
+        self.addCleanup(empty_srv.close)
+
+        tr = HdcServerTransport(port=empty_srv.port)
+        self.assertEqual(tr.list_targets(), [])
+        hres = tr.host_command(["tconn", "192.0.2.9:5555"])
+        self.assertEqual(hres.returncode, 0)
+        self.assertEqual(empty_srv.requests[-1], ("", "tconn 192.0.2.9:5555"))
+
+        with self.assertRaises(DeviceNotFoundError):
+            _ = tr.target
+        with self.assertRaises(DeviceNotFoundError):
+            tr.shell(["echo", "hi"])
+
+        empty_srv.targets = ["192.0.2.9:5555"]
+        self.assertEqual(tr.target, "192.0.2.9:5555")
+
+        closed = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        closed.bind(("127.0.0.1", 0))
+        closed_port = closed.getsockname()[1]
+        closed.close()
+        with self.assertRaises(TransportError) as ctx:
+            discover_hdc_server(explicit_port=closed_port, timeout=0.1)
+        msg = str(ctx.exception)
+        self.assertIn("--server-port", msg)
+        self.assertIn("--target", msg)
+
 
 if __name__ == "__main__":
     unittest.main()

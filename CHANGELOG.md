@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.4.0 · 2026-12-15
+
+Semantic locators, auto-wait assertions, whole-value verified input, bounded container scrolling, opt-in failure capture, and atomic same-display `observe`.
+
+### Added
+
+- Lazy, immutable `Locator` / `LocatorSpec` backed by an unpruned `QueryTree` preserving ancestor chains, disabled nodes, `displayId`, `accessibilityId`, `hashcode`, `hierarchy`, and `clip` attributes without mutating caller refs.
+- Auto-wait & retryable assertions (`wait_for` / `expect`) with shared monotonic `Deadline` propagation across both CLI and Server transports, including `timeout_s=0` single-shot bounded observation.
+- Pre-verified single-dispatch `Locator.click` with same-window clickable ancestor resolution, clipped hit-point validation, and `windows(include_hidden=True)` occlusion checks on both PC and phone.
+- `Locator.fill` with text-independent field anchoring, whole-value echo polling, non-empty `Ctrl+A`+`Backspace` clear/replace, and structured `restore_pending` state in `paste_restore`.
+- Container-scoped `Locator.scroll_into_view` with nearest-scrollable-ancestor ownership, layout stabilization, skip detection (`coverage_unknown`), `no_progress`, and `cycle_detected`.
+- Opt-in local `FailureCapture` (`0o700` dir, `0o600` files, whitelisted `manifest.json`, zero extra `dumpLayout` calls) and `uitest uiInput text` redaction.
+- Unified CLI (`find`, `wait-for`, `expect`, `click-element --locator`, `fill`, `scroll-into-view`, `observe`) and MCP tools (34 regular / 42 admin) with atomic same-display `observe` ref/mapper publishing, multi-device `list_targets` / `select_target`, and optional per-call `target` isolation.
+- Opt-in `focus --activate` (and MCP `focus_window(activate=true)`) occluded-window recovery via `/proc/<pid>/cmdline` bundle lookup, `ui-tree --window <name|id>` / `--max-elements 0` / `--no-merge-windows`, `screenshot --path` alias, and lazy `HdcServerTransport` target resolution with 3-state `doctor` server diagnostics.
+- Offline scripted-memory examples `fill_and_verify.py` and `scroll_and_find.py`.
+
+### Fixed
+
+- `UITree.to_compact_text(None)` no longer raises `TypeError`; `UITree.to_compact_text` now surfaces explicit truncation headers/footers and multi-window group headers.
+- `actions.apps` and `actions.management` admin functions now enforce `guard=` fail-closed (`BlockedActionError` when disabled).
+- `device.type_text(..., submit=True)` now waits briefly for paste/input settle before Enter and reports `submit_dispatched` / `submit_verified: False` honestly instead of implying verified navigation.
+- `CommandExecutionError.diagnostic()` now redacts coordinate-free `uitest uiInput text` payloads.
+
 ## 0.3.0 · 2026-12-13
 
 The first public release targets Python 3.10+ and keeps Pillow optional.

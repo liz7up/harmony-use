@@ -1,4 +1,4 @@
-"""Send JSON-RPC requests to an in-process MCP server and read the model."""
+"""Send JSON-RPC requests to an in-process MCP server and run observe + get_device_info."""
 
 import json
 
@@ -24,7 +24,9 @@ def main():
     print("Server", hello["serverInfo"]["version"])
     tools = request(2, "tools/list", {})["tools"]
     print("Tools", len(tools))
-    result = request(3, "tools/call", {"name": "get_device_info", "arguments": {}})
+    obs = request(3, "tools/call", {"name": "observe", "arguments": {"include_screenshot": False}})
+    print("Observed elements", json.loads(obs["content"][0]["text"])["element_count"])
+    result = request(4, "tools/call", {"name": "get_device_info", "arguments": {}})
     print("Model", json.loads(result["content"][0]["text"])["device"]["model"])
 
 

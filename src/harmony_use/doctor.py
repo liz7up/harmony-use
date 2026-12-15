@@ -28,7 +28,14 @@ _AUTHORIZE = (
     "Unlock the device, enable developer mode and USB or wireless debugging, "
     "and accept the HDC authorization prompt. Check hdc list targets -v."
 )
-_SERVER = "Check the running HDC server and --server-port, or try --transport cli."
+_SERVER = (
+    "Check the running HDC server and --server-port (local HDC server TCP port, not "
+    "the device --target port), or start: hdc -m -s ::ffff:127.0.0.1:8710 (or 18710 on HarmonyOS PC)."
+)
+_SERVER_NO_TARGETS = (
+    "Connect a target with: harmony-use --allow-device-admin --transport server "
+    "connect <ip:port> (or hdc tconn <ip:port>)."
+)
 
 
 def _connection_hint(options, target):
@@ -53,7 +60,11 @@ def _connection_hint(options, target):
 
 def _check_hdc(mode, hdc_path, add):
     if mode == "server":
-        add("hdc", "skip", "Server mode does not run the CLI executable")
+        add(
+            "hdc",
+            "skip",
+            "Not required in server mode (connects directly to local HDC server TCP port)",
+        )
         return
     try:
         path = discover_hdc(hdc_path)
@@ -268,7 +279,7 @@ def diagnose(
         add(
             "targets",
             "fail",
-            "Cannot list HDC targets",
+            "HDC server unreachable" if mode == "server" else "Cannot list HDC targets",
             _SERVER
             if mode == "server"
             else "Check hdc list targets -v and the HDC installation.",
@@ -288,12 +299,19 @@ def diagnose(
         return shlex.join(args)
 
     if not targets or (requested and requested not in targets):
-        detail = (
-            f"Requested target {requested!r} is not connected"
-            if requested
-            else "No connected HDC targets"
-        )
-        add("targets", "fail", detail, _connection_hint(options, requested))
+        if mode == "server" and not targets and not requested:
+            detail = "HDC server reachable, but 0 connected targets"
+            hint = _connection_hint(options, requested)
+            if hint == _AUTHORIZE:
+                hint = f"{_SERVER_NO_TARGETS} {_AUTHORIZE}"
+        else:
+            detail = (
+                f"Requested target {requested!r} is not connected"
+                if requested
+                else "No connected HDC targets"
+            )
+            hint = _connection_hint(options, requested)
+        add("targets", "fail", detail, hint)
         report["next_steps"] = [command("doctor", t) for t in targets]
         return report
     try:

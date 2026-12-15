@@ -591,16 +591,19 @@ class TransportFallbackAndObservabilityTests(unittest.TestCase):
             connect(hdc_path=fake_hdc, transport="server", server_port=closed_port)
 
     def test_stopped_server_auto_fallback_and_list_targets(self):
-        ephemeral_srv = FakeHdcServer(targets=("127.0.0.1:39609",))
-        stopped_port = ephemeral_srv.port
-        tr_up = create_transport(transport="auto", server_port=stopped_port)
-        self.assertIsInstance(tr_up, HdcServerTransport)
-        self.assertIsNone(tr_up.fallback_reason)
-        ephemeral_srv.close()
-
+        # Keep both listeners bound until their ports are allocated. Otherwise
+        # the CLI backend can reuse the just-closed port and answer the probe.
         cli_backend = FakeHdcServer(targets=("127.0.0.1:39609",))
         self.addCleanup(cli_backend.close)
         fake_hdc = self._make_fake_hdc_binary(cli_backend.port)
+        ephemeral_srv = FakeHdcServer(targets=("127.0.0.1:39609",))
+        try:
+            stopped_port = ephemeral_srv.port
+            tr_up = create_transport(transport="auto", server_port=stopped_port)
+            self.assertIsInstance(tr_up, HdcServerTransport)
+            self.assertIsNone(tr_up.fallback_reason)
+        finally:
+            ephemeral_srv.close()
 
         tr_fb = create_transport(
             hdc_path=fake_hdc, transport="auto", server_port=stopped_port

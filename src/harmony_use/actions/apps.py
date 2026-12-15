@@ -5,6 +5,7 @@ import uuid
 
 from harmony_use.errors import CommandExecutionError, ValidationError
 from harmony_use.perception.windows import parse_windows
+from harmony_use.safety.guard import require_device_admin
 from harmony_use.transport.base import shell_readonly
 
 
@@ -40,10 +41,10 @@ def list_apps(transport, keyword=None):
     return parse_app_bundles(r.stdout, keyword=keyword)
 
 
-def bundle_info(transport, bundle_name: str) -> dict:
+def bundle_info(transport, bundle_name: str, timeout: float = 30.0) -> dict:
     """Read the JSON object following the bundle header in bm dump -n."""
     _validate_arg(bundle_name, "bundle_name")
-    r = shell_readonly(transport, ["bm", "dump", "-n", bundle_name])
+    r = shell_readonly(transport, ["bm", "dump", "-n", bundle_name], timeout=timeout)
     start = r.stdout.find("{")
     if start < 0:
         raise CommandExecutionError(
@@ -82,7 +83,8 @@ def stop_app(transport, bundle_name):
     return transport.shell(["aa", "force-stop", bundle_name])
 
 
-def install_app(transport, path: str, replace: bool = True):
+def install_app(transport, path: str, replace: bool = True, *, guard=None):
+    require_device_admin(guard, "install_app")
     _validate_arg(path, "path", allow_spaces=True)
     if getattr(transport, "transport_kind", "") == "server":
         remote_tmp = f"/data/local/tmp/hu_install_{uuid.uuid4().hex[:8]}.hap"
@@ -102,7 +104,8 @@ def install_app(transport, path: str, replace: bool = True):
     return transport.host_command(argv, check=True, timeout=120.0)
 
 
-def uninstall_app(transport, bundle_name: str):
+def uninstall_app(transport, bundle_name: str, *, guard=None):
+    require_device_admin(guard, "uninstall_app")
     _validate_arg(bundle_name, "bundle_name")
     return transport.host_command(["uninstall", bundle_name], check=True)
 

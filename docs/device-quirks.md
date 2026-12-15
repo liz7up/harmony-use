@@ -214,7 +214,7 @@ Client -> Server: exact 12B server banner + 32B UTF-8 connectKey (zero-padded)
 - **`uitest inputText` ASCII letters are captured by the active Chinese IME composition.** Injecting `huabc123` reproducibly produced `换成23` in the target field: the letters were eaten as pinyin composition and the digit `1` committed candidate #1 (`换成`); only trailing digits landed. UTF-8 Chinese text round-trips fine. Consequence: never type ASCII credentials/URLs/commands into ArkUI fields via inputText on a Chinese-IME system — use clipboard paste mode instead.
 - **keyevent delivery verified (`PROBE_KEY:code=2017`)**: on fresh launch with `defaultFocus(true)`, `uinput -K` key `a` immediately reached the helper app (`code=2017`). The earlier `unknown` verdict occurred because ArkUI `Text` with `.focusable(true)` does not take focus on click without `.focusOnTouch(true)` after `TextInput` steals focus (fixed in `helpers/helper_app/.../Index.ets`).
 
-## Addendum 2026-12-12 — clipboard preservation ([#13](https://github.com/liz7up/harmony-use/issues/13))
+## Addendum 2026-12-12 — clipboard preservation ([README](../README.md#optional-clipboard-restoration))
 
 Tested on one HAD-W32 PC running OpenHarmony 7.0.0.130 (API 26). The stock
 `org.harmonyuse.helper` 0.1.0 advertises an enabled, visible `ClipboardAbility`
@@ -290,3 +290,7 @@ clipboard contents. This also matters for the L1 UTF-8 probe.
   Ctrl+V confirmed the newer sample survived. The change-count check and
   write remain separate operations. This test covers a detectable intervening
   write and cannot rule out a race between the check and write.
+### Sandboxed / no-CLI-`hdc` `--transport server` bootstrap
+
+- When running inside a sandbox where the `hdc` CLI binary is unavailable or blocked from spawning, start a local TCP `hdc` daemon on the host (`hdc -m -s ::ffff:127.0.0.1:8710`, or `18710` on HarmonyOS PC) and use `--transport server` (`--server-port` specifies that local HDC server TCP port, not the device `--target` port).
+- `HdcServerTransport` resolves targets lazily so zero-target servers can still run `list_targets()` and `harmony-use --allow-device-admin --transport server connect <ip:port>`.

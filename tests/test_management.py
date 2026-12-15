@@ -206,6 +206,35 @@ class ManagementTests(unittest.TestCase):
             self.assertEqual(res.stdout, "Connect OK")
             cli_mock.assert_called_once()
 
+    def test_low_level_actions_fail_closed_without_enabled_guard(self):
+        from harmony_use.actions import apps as app_actions
+        from harmony_use.actions import management as mgmt_actions
+        from harmony_use.safety.guard import SafetyGuard
+
+        blocked_calls = [
+            lambda g: app_actions.install_app(self.transport, "app.hap", guard=g),
+            lambda g: app_actions.uninstall_app(self.transport, "com.example.demo", guard=g),
+            lambda g: mgmt_actions.connect_wireless(self.transport, "192.0.2.2:5555", guard=g),
+            lambda g: mgmt_actions.disconnect_wireless(self.transport, "192.0.2.2:5555", guard=g),
+            lambda g: mgmt_actions.push_file(self.transport, "a.bin", "/data/local/tmp/a.bin", guard=g),
+            lambda g: mgmt_actions.pull_file(self.transport, "/data/local/tmp/a.bin", "a.bin", guard=g),
+            lambda g: mgmt_actions.forward_port(self.transport, "tcp:8080", "tcp:8080", guard=g),
+            lambda g: mgmt_actions.remove_port_forward(self.transport, "tcp:8080", "tcp:8080", guard=g),
+        ]
+        for fn in blocked_calls:
+            for disabled_guard in (None, SafetyConfig(allow_device_admin=False)):
+                with self.assertRaises(BlockedActionError):
+                    fn(disabled_guard)
+        self.assertEqual(self.transport.calls, [])
+
+        for enabled_guard in (
+            SafetyConfig(allow_device_admin=True),
+            SafetyGuard(SafetyConfig(allow_device_admin=True)),
+        ):
+            for fn in blocked_calls:
+                fn(enabled_guard)
+        self.assertEqual(len(self.transport.calls), 16)
+
 
 if __name__ == "__main__":
     unittest.main()

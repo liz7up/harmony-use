@@ -13,7 +13,7 @@ Computer-use toolkit for **HarmonyOS PC, tablet, and phone**. It gives Python pr
 
 `harmony-use` is designed around the OpenHarmony developer tools already present on a device. It has **no required third-party Python runtime dependencies**: the core package and MCP server use only the Python 3.10+ standard library. Pillow is an optional `vision` extra used only for numbered visual grounding, image cropping, and pixel-diff helpers; it is not required by the core package or MCP server.
 
-> [Download 0.3.0](https://github.com/liz7up/harmony-use/releases/tag/v0.3.0). See [installation](#installation), [10 examples](examples/README.md), [changes](CHANGELOG.md), [contributing](CONTRIBUTING.md) and [private reporting](SECURITY.md).
+> [Download 0.4.0](https://github.com/liz7up/harmony-use/releases/tag/v0.4.0). See [installation](#installation), [12 examples](examples/README.md), [changes](CHANGELOG.md), [contributing](CONTRIBUTING.md) and [private reporting](SECURITY.md).
 
 ## Phone demo
 
@@ -103,11 +103,13 @@ harmony-use devices --json
 # Device information
 harmony-use info --json
 
-# Save a screenshot scaled to 1280px wide
+# Save a screenshot scaled to 1280px wide (use --full-res for physical_width x physical_height; --path is an alias for --out)
 harmony-use screenshot --out shot.jpeg --max-width 1280
+harmony-use screenshot --path shot.jpeg --full-res
 
-# Dump a compact accessibility tree (default text output)
+# Dump a compact accessibility tree (default text output; --max-elements 0 for unlimited; --window accepts ID or name)
 harmony-use ui-tree --max-elements 80
+harmony-use ui-tree --window browser0 --no-merge-windows --max-elements 0
 
 # Dump structured JSON and optionally save the raw accessibility payload
 harmony-use ui-tree --json --raw-out raw-layout.json
@@ -119,9 +121,10 @@ harmony-use screenshot --out full.jpeg --full-res
 harmony-use windows --json
 harmony-use windows --all --json
 
-# Show the currently focused window, or focus by ID / exact name / unique substring
+# Show the currently focused window, or focus by ID / exact name / unique substring (--activate launches/raises occluded apps)
 harmony-use focus --json
 harmony-use focus 72
+harmony-use focus browser0 --activate
 
 # Dry-run a right double-click at physical display coordinates
 harmony-use --dry-run click 640 400 --button right --clicks 2 --json
@@ -208,10 +211,48 @@ Coordinate spaces:
 
 ### Focus, element clicks and scrolling
 
-- `focus_window` checks the title-bar point for known obstructions, clicks at most once and checks the focused window on that display. A blocked point or unconfirmed focus raises `WindowFocusError` (CLI nonzero exit, MCP `isError=true`). Inspect the windows before sending keys. A planned dry-run click has `verified=false`.
+- `focus_window` checks the title-bar point for known obstructions, clicks at most once and checks the focused window on that display. A blocked point or unconfirmed focus raises `WindowFocusError` (CLI nonzero exit, MCP `isError=true`). Pass `--activate` (CLI `focus <window> --activate`, MCP `activate=true`) to resolve the occluded window's bundle via `/proc/<pid>/cmdline` and launch/raise it, then verify focus. A planned dry-run click has `verified=false`.
+- `type --submit` waits briefly after typing/pasting and dispatches Enter best-effort without verifying navigation (`submit_verified: false`); use `Locator.fill` + `expect`/`wait-change` when verification is required.
+- Low-level `harmony_use.actions.apps` and `harmony_use.actions.management` admin functions (`install_app`, `uninstall_app`, `connect_wireless`, `disconnect_wireless`, `push_file`, `pull_file`, `forward_port`, `remove_port_forward`) enforce `guard=` fail-closed and raise `BlockedActionError` unless `SafetyConfig(allow_device_admin=True)` or an enabled `SafetyGuard` is passed.
 - `click_element` reads a fresh layout. Supply either text or a ref. Text prefers a unique clickable match. A ref from the latest UI tree or numbered screenshot is matched by window, app, control type, ID and labels. If it disappeared, changed or cannot be uniquely identified, inspect the UI again. A layout can still change between capture and input.
 - Within an SDK or MCP session, the last observation supplies the display and query filters. With no previous observation, including standalone CLI calls, a ref indexes the current layout only. For separate invocations prefer `harmony-use click-element --text "OK" --exact`.
 - On PC, vertical wheel `amount` has no fixed pixel scale. For short ArkWeb steps try `harmony-use key pagedown` or `pageup` in the focused view. For touch-friendly lists try `harmony-use scroll 640 700 --direction down --method swipe --amount 2` (SDK and MCP use `method="swipe"`). This requests a 200-physical-pixel finger movement up. Keep the gesture inside the list. Content travel depends on the app.
+
+## Semantic locators & combined `observe`
+
+v0.4.0 adds lazy `Locator` queries and atomic same-display `observe` with shared semantics across SDK, CLI, and MCP:
+
+| Capability | Python SDK | CLI (`--json`) | MCP Tool |
+|---|---|---|---|
+| Atomic observation | `device.observe(...)` | `harmony-use observe` | `observe` |
+| Query elements | `loc.find(...)` / `loc.count()` | `harmony-use find --locator JSON` | `find_elements` |
+| Wait / Assert | `loc.wait_for(...)` / `loc.expect(...)` | `harmony-use wait-for` / `expect` | `wait_for_element` / `expect_element` |
+| Verified click | `loc.click(...)` | `harmony-use click-element --locator JSON` | `click_element` (with `locator`) |
+| Whole-value fill | `loc.fill(val, mode=...)` | `harmony-use fill --locator JSON` | `fill_element` |
+| Bounded scroll | `loc.scroll_into_view(container=...)` | `harmony-use scroll-into-view` | `scroll_into_view` |
+
+```python
+from harmony_use import FailureCapture, connect
+
+device = connect()
+obs = device.observe(display_id=0, bundle_name="com.example.app", max_elements=150)
+scope = dict(display_id=0, bundle_name="com.example.app", window_id=obs.focused_window_ids[0])
+
+btn = device.locator(element_type="Button", text="Continue", **scope)
+btn.wait_for(state="present", timeout_s=5.0)
+btn.click(timeout_s=5.0)
+btn.expect(state="text_equals", value="Done", timeout_s=5.0)
+
+field = device.locator(element_type="TextInput", hint="Search", **scope)
+res = field.fill("方案A12", mode="paste", timeout_s=15.0)
+if res.requires_user_action:
+    raise RuntimeError(f"Stop automation: {res.reason}")
+```
+
+- **Error & exit contract**: Semantic domain failures (`ok: false`) preserve structured redacted results — CLI writes JSON to `stdout` and exits `1` (usage/transport errors write to `stderr` and exit `2`), while MCP returns `isError=true` and stays responsive to `ping`.
+- **Recovery prompts**: When `requires_user_action` is `true` (`restore_pending` or `human_intervention`), stop automation immediately and do not auto-retry.
+- **Opt-in failure capture & cleanup**: Disabled by default. Pass `FailureCapture(directory=..., save_layout=..., save_screenshot=...)` in SDK or `--failure-dir` / `--save-failure-layout` / `--save-failure-screenshot` in CLI (`0o600` files in `0o700` dirs). Default diagnostics, timing traces, and whitelisted `manifest.json` omit query/input values; saved layouts and screenshots may include visible screen text or pixels — delete capture directories after debugging. MCP never accepts host failure-capture paths.
+- **`observe` scope & consistency**: `observe` atomically publishes `_last_ui_tree`, `_last_ui_scope`, and `_last_mappers[display_id]` only when pre/post same-display focus and target window checks pass; on mismatch, old refs and mappers remain intact. Note that `observe` consistency checks and optional screenshots inspect the display and may include content outside the requested bundle/window scope. Subsequent actions re-resolve targets rather than reusing stale coordinates.
 
 ## More CLI commands
 
@@ -384,6 +425,23 @@ Start with `--dry-run` and call `get_device_info` to check the model. If your cl
 }
 ```
 
+For multiple devices, run `harmony-use devices --json` first and configure separate named MCP server entries bound with `--target`:
+
+```json
+{
+  "mcpServers": {
+    "harmony-pc": {
+      "command": "harmony-use-mcp",
+      "args": ["--dry-run", "--target", "PC_TARGET_ID"]
+    },
+    "harmony-phone": {
+      "command": "harmony-use-mcp",
+      "args": ["--dry-run", "--target", "PHONE_TARGET_ID"]
+    }
+  }
+}
+```
+
 Devin or another agent runtime that supports command-based MCP servers can use the same command. Cherry Studio also accepts this stdio configuration.
 
 If running from a source checkout rather than an installed environment, use a wrapper command that sets `PYTHONPATH` appropriately and selects your Python interpreter.
@@ -392,8 +450,13 @@ The MCP entry point accepts `--target`, `--hdc`, `--transport cli|auto|server`, 
 
 ### MCP tools
 
-The server exposes **26 tools by default** (and **34 tools** when `--allow-device-admin` / `HARMONY_ALLOW_DEVICE_ADMIN=1` is enabled):
+The server exposes **34 tools by default** (and **42 tools** when `--allow-device-admin` / `HARMONY_ALLOW_DEVICE_ADMIN=1` is enabled):
+`list_targets`, `select_target`, `find_elements`, `wait_for_element`, `expect_element`, `fill_element`, `scroll_into_view`, `observe` (multi-device & semantic v0.4 tools), alongside the v0.3 observation, input, window, app, and read-only system tools.
 
+All device-scoped tools accept an optional `target` parameter (overriding the session default set via `select_target`, `--target`, or `HARMONY_TARGET`). Per-target `HarmonyDevice` instances isolate `ref`s, coordinate mappers, and HITL baselines, and disconnected targets never fall back or replay onto another online device.
+
+- `list_targets` (optional `include_info=true`)
+- `select_target`
 - `get_device_info`
 - `screenshot`
 - `get_ui_tree`
@@ -474,7 +537,11 @@ per-command subprocess spawn overhead and batching read-only queries with `shell
   mapped ports such as `18710` on HarmonyOS PC) for a verified `OHOS HDC` banner; falls
   back to `cli` **only** during connection/handshake (never after a command is sent).
 - `--transport server`: strictly uses the local `hdc` server socket and raises
-  `TransportError` if unreachable (never spawns a new `hdc` server).
+  `TransportError` if unreachable (never spawns a new `hdc` server). In sandboxed
+  environments without a working `hdc` CLI binary, start a local TCP `hdc` daemon on
+  the host (`hdc -m -s ::ffff:127.0.0.1:8710` or `18710` on HarmonyOS PC) and connect
+  targets via `harmony-use --allow-device-admin --transport server connect <ip:port>`.
+  (`--server-port` specifies the local HDC server TCP port, not the device `--target` port.)
 
 Configure via CLI/MCP flags (`--transport`, `--server-port`), Python
 `connect(..., transport="auto", server_port=...)`, or environment variables
@@ -501,7 +568,7 @@ PYTHONPATH=src python3 scripts/diff_test_transport.py --target "$HARMONY_TARGET"
 
 ## Input boundaries
 
-UTF-8 text entry through `uitest uiInput inputText` works for ArkUI text inputs, including Chinese text in tested scenarios. It may not work in every terminal, Electron, or custom input surface; use the optional clipboard-helper paste mode there. The pure-Python `HdcServerTransport` (`--transport auto|server`) connects to an already-running local `hdc` server without spawning `hdc` per command; `cli` remains the default mode until `auto` is promoted in v0.3.1.
+UTF-8 text entry through `uitest uiInput inputText` works for ArkUI text inputs, including Chinese text in tested scenarios. It may not work in every terminal, Electron, or custom input surface; use the optional clipboard-helper paste mode there. The pure-Python `HdcServerTransport` (`--transport auto|server`) connects to an already-running local `hdc` server without spawning `hdc` per command; `cli` remains the default transport.
 
 ## Roadmap
 
@@ -510,7 +577,7 @@ Our goal is to help developers, testers and AI agents complete real tasks reliab
 | Release | Priorities |
 |---|---|
 | v0.3.0 · First public release | Verify window focus, improve errors, refresh element positions before clicking, test phone input, simplify setup and publish packages and examples. |
-| v0.4 · Semantic automation | Locators, automatic waiting, scrolling to elements, assertions and failure diagnostics. |
+| v0.4.0 · Semantic locators & `observe` | Lazy `Locator`, auto-wait & `expect`, single-dispatch `click`, whole-value verified `fill`, container-scoped `scroll_into_view`, opt-in `FailureCapture`, unified CLI/MCP exit/error contract, and atomic same-display `observe`. |
 | v0.5 · Developer tools | Local Inspector, code generation, recording and replay. |
 | v0.6 · AI agents | Compact UI updates, error recovery, human intervention and hardware task benchmarks. |
 

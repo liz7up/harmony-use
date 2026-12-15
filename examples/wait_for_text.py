@@ -1,21 +1,12 @@
-"""Poll fresh layouts until an exact label appears or the time budget expires."""
-
-import time
+"""Wait for an exact label using the v0.4 Locator auto-wait engine."""
 
 from _example_transport import example_device
 
 
-def wait_for_text(device, label, timeout=5):
-    deadline = time.monotonic() + timeout
-    while True:
-        tree = device.ui_tree(max_elements=None, update_refs=False)
-        matches = tree.find(text=label, exact=True)
-        if matches:
-            return len(matches)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return 0
-        time.sleep(min(0.4, remaining))
+def wait_for_text(device, label, timeout=5.0):
+    loc = device.locator(text=label, exact=True)
+    res = loc.wait_for(state="present", timeout_s=timeout)
+    return res.match_count if res.ok else 0
 
 
 if __name__ == "__main__":

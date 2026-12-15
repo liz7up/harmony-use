@@ -52,8 +52,14 @@ from harmony_use.perception.vision import (
     compute_image_diff,
     crop_screenshot,
 )
-from harmony_use.perception.windows import list_windows, occluding_window, parse_windows
+from harmony_use.perception.windows import (
+    list_windows,
+    occluding_window,
+    parse_windows,
+    resolve_window_bundle,
+)
 from harmony_use.safety.guard import SafetyGuard
+from harmony_use.semantic.locator import Locator, LocatorSpec
 from harmony_use.transport import create_transport, shell_batch_readonly, shell_readonly
 from harmony_use.transport.base import has_hdc_fail
 
@@ -75,13 +81,17 @@ def _normalize_button(button) -> int:
 class HarmonyDevice:
     """Facade combining perception, input actions, coordinate mapping, and safety."""
 
+    _submit_settle_s: float = 0.25
+
     def __init__(
         self, transport, safety: Optional[SafetyConfig] = None, clipboard=None
     ):
         self.transport = transport
         self.guard = SafetyGuard(
             safety or SafetyConfig(),
-            lambda display=0: get_last_input_time_us(self.transport, display),
+            lambda display=0: get_last_input_time_us(
+                self.transport, display, timeout=self.guard.query_timeout
+            ),
         )
         self._device_info = None
         self._displays_cache: Optional[list] = None
@@ -100,22 +110,29 @@ class HarmonyDevice:
         if self.guard.is_dry_run:
             return ActionResult(True, action, {"dry_run": True, **detail})
         fn()
-        self.guard.after_action(guard_display_id)
+        try:
+            self.guard.after_action(guard_display_id)
+        except Exception as exc:
+            try:
+                exc.after_dispatch = True
+            except Exception:
+                pass
+            raise
         return ActionResult(True, action, detail)
 
-    def info(self, refresh=False):
+    def info(self, refresh=False, timeout=30.0):
         if refresh or self._device_info is None:
-            self._device_info = get_device_info(self.transport)
+            self._device_info = get_device_info(self.transport, timeout=timeout)
             self._displays_cache = list(self._device_info.displays)
         return self._device_info
 
-    def displays(self, refresh=False):
+    def displays(self, refresh=False, timeout=30.0):
         if refresh or self._displays_cache is None:
-            self._displays_cache = list_displays(self.transport)
+            self._displays_cache = list_displays(self.transport, timeout=timeout)
         return self._displays_cache
 
-    def windows(self, include_hidden=False):
-        return list_windows(self.transport, include_hidden=include_hidden)
+    def windows(self, include_hidden=False, timeout=30.0):
+        return list_windows(self.transport, include_hidden=include_hidden, timeout=timeout)
 
     def focused_window(self):
         for window in self.windows():
@@ -133,8 +150,9 @@ class HarmonyDevice:
         max_height=None,
         save_path=None,
         update_mapper=True,
+        timeout=30.0,
     ):
-        displays = self.displays()
+        displays = self.displays(timeout=timeout)
         physical = None
         for display in displays:
             if display.display_id == display_id:
@@ -147,6 +165,7 @@ class HarmonyDevice:
             max_width=max_width,
             max_height=max_height,
             save_path=save_path,
+            timeout=timeout,
         )
         if update_mapper:
             self._last_mappers[display_id] = shot.mapper
@@ -161,7 +180,20 @@ class HarmonyDevice:
         max_elements=200,
         save_raw_path=None,
         update_refs=True,
+        timeout=30.0,
+        deadline=None,
     ):
+        if max_elements is not None:
+            if (
+                isinstance(max_elements, bool)
+                or not isinstance(max_elements, int)
+                or max_elements < 0
+            ):
+                raise ValidationError(
+                    "max_elements must be a non-negative integer (0 for unlimited)"
+                )
+            if max_elements == 0:
+                max_elements = None
         tree = dump_ui_tree(
             self.transport,
             display_id=display_id,
@@ -170,6 +202,8 @@ class HarmonyDevice:
             merge_windows=merge_windows,
             max_elements=max_elements,
             save_raw_path=save_raw_path,
+            timeout=timeout,
+            deadline=deadline,
         )
         if update_refs:
             self._last_ui_tree = tree
@@ -179,6 +213,66 @@ class HarmonyDevice:
                 "merge_windows": merge_windows,
             }
         return tree
+
+    def locator(
+        self,
+        *,
+        text=None,
+        resource_id=None,
+        element_type=None,
+        description=None,
+        hint=None,
+        clickable=None,
+        scrollable=None,
+        exact=None,
+        display_id=0,
+        bundle_name=None,
+        window_id=None,
+        merge_windows=None,
+    ) -> Locator:
+        """Build a lazy, immutable semantic Locator without issuing any I/O."""
+        spec = LocatorSpec.create(
+            text=text,
+            resource_id=resource_id,
+            element_type=element_type,
+            description=description,
+            hint=hint,
+            clickable=clickable,
+            scrollable=scrollable,
+            exact=exact,
+            display_id=display_id,
+            bundle_name=bundle_name,
+            window_id=window_id,
+            merge_windows=merge_windows,
+        )
+        return Locator(self, spec)
+
+    def observe(
+        self,
+        *,
+        display_id: int = 0,
+        bundle_name: Optional[str] = None,
+        window_id: Optional[int] = None,
+        merge_windows: Optional[bool] = None,
+        max_elements: int = 150,
+        include_screenshot: bool = False,
+        max_width: int = 1280,
+        timeout_s: float = 15.0,
+    ):
+        """Capture same-display windows, UI tree, and optional screenshot consistently."""
+        from harmony_use.semantic.observe import device_observe
+
+        return device_observe(
+            self,
+            display_id=display_id,
+            bundle_name=bundle_name,
+            window_id=window_id,
+            merge_windows=merge_windows,
+            max_elements=max_elements,
+            include_screenshot=include_screenshot,
+            max_width=max_width,
+            timeout_s=timeout_s,
+        )
 
     def _resolve_coords(self, x, y, display_id=0, coord_space="physical"):
         if coord_space == "physical":
@@ -530,12 +624,16 @@ class HarmonyDevice:
             else:
                 result = input_actions.type_text(self.transport, text, x, y, display_id)
             if submit:
+                if self._submit_settle_s > 0:
+                    time.sleep(self._submit_settle_s)
                 result = input_actions.press_keys(self.transport, ["enter"], display_id)
             return result
 
-        return self._exec(
-            "type_text", action, display_id, length=len(text), submit=submit, mode=mode
-        )
+        detail = {"length": len(text), "submit": submit, "mode": mode}
+        if submit:
+            detail["submit_dispatched"] = not self.guard.is_dry_run
+            detail["submit_verified"] = False
+        return self._exec("type_text", action, display_id, **detail)
 
     def hold_key(self, keys, duration_ms=500, display_id=0):
         codes = parse_key_combo(keys)
@@ -627,9 +725,17 @@ class HarmonyDevice:
             bundle=bundle_name,
         )
 
-    def focus_window(self, window_id_or_name):
+    def focus_window(self, window_id_or_name, *, activate: bool = False):
         windows = self.windows()
-        match = self._find_window(window_id_or_name, windows=windows)
+        try:
+            match = self._find_window(window_id_or_name, windows=windows)
+        except ElementNotFoundError:
+            if not activate:
+                raise
+            all_windows = self.windows(include_hidden=True)
+            match = self._find_window(
+                window_id_or_name, windows=all_windows, include_hidden=True
+            )
         if match.focused:
             if any(
                 w.focused
@@ -651,15 +757,77 @@ class HarmonyDevice:
         rect = match.rect
         x = rect.x + rect.width // 2
         y = rect.y + min(20, rect.height // 10)
-        if not rect.is_valid or x < 0 or y < 0:
+        valid_point = rect.is_valid and x >= 0 and y >= 0
+        blocker = occluding_window(windows, match, x, y) if (match.visible and valid_point) else None
+        if blocker or not match.visible or not valid_point:
+            if activate:
+                target_bundle = resolve_window_bundle(self.transport, match.pid)
+                if not target_bundle:
+                    raise WindowFocusError(
+                        f"cannot activate occluded window {match.window_id} ({match.name}): "
+                        f"could not resolve bundle name for pid {match.pid}; "
+                        "launch the app bundle explicitly"
+                    )
+                self.launch_app(target_bundle)
+                if self.guard.is_dry_run:
+                    return ActionResult(
+                        True,
+                        "focus_window",
+                        {
+                            "window_id": match.window_id,
+                            "window": match.name,
+                            "bundle": target_bundle,
+                            "activated": True,
+                            "dry_run": True,
+                            "verified": False,
+                        },
+                    )
+                deadline = time.monotonic() + 2.0
+                while True:
+                    focused = [
+                        w
+                        for w in self.windows()
+                        if w.display_id == match.display_id and w.visible and w.focused
+                    ]
+                    if len(focused) == 1 and (
+                        focused[0].window_id == match.window_id
+                        or focused[0].pid == match.pid
+                    ):
+                        return ActionResult(
+                            True,
+                            "focus_window",
+                            {
+                                "window_id": focused[0].window_id,
+                                "window": focused[0].name,
+                                "bundle": target_bundle,
+                                "activated": True,
+                                "verified": True,
+                            },
+                        )
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        ids = [w.window_id for w in focused]
+                        raise WindowFocusError(
+                            f"launched {target_bundle} to activate window {match.window_id} "
+                            f"({match.name}) on display {match.display_id}, but could not "
+                            f"verify focus. Focused window IDs: {ids}."
+                        )
+                    time.sleep(min(0.1, remaining))
+            if blocker:
+                target_bundle = resolve_window_bundle(self.transport, match.pid)
+                hint = (
+                    f" Expose the target window first, or run "
+                    f"'harmony-use focus {match.name} --activate'"
+                )
+                if target_bundle:
+                    hint += f" / 'harmony-use launch {target_bundle}'"
+                hint += "."
+                raise WindowFocusError(
+                    f"focus point for window {match.window_id} ({match.name}) is occluded by "
+                    f"window {blocker.window_id} ({blocker.name}) on display {match.display_id}."
+                    + hint
+                )
             raise WindowFocusError(f"invalid focus point for window {match.window_id}")
-        blocker = occluding_window(windows, match, x, y)
-        if blocker:
-            raise WindowFocusError(
-                f"focus point for window {match.window_id} is occluded by "
-                f"window {blocker.window_id} on display {match.display_id}. "
-                "Expose the target window first."
-            )
         result = self.click(x, y, display_id=match.display_id, coord_space="physical")
         result.action = "focus_window"
         result.detail.update(
@@ -693,10 +861,11 @@ class HarmonyDevice:
                 )
             time.sleep(min(0.1, remaining))
 
-    def _find_window(self, window_id_or_name, *, windows=None):
+    def _find_window(self, window_id_or_name, *, windows=None, include_hidden: bool = False):
         if windows is None:
-            windows = self.windows()
-        windows = [window for window in windows if window.visible]
+            windows = self.windows(include_hidden=include_hidden)
+        if not include_hidden:
+            windows = [window for window in windows if window.visible]
         for window in windows:
             if (
                 str(window.window_id) == str(window_id_or_name)
@@ -843,8 +1012,8 @@ class HarmonyDevice:
                     True, diff, time.monotonic() - started, polls, latest
                 )
 
-    def clipboard_info(self):
-        return get_clipboard_info(self.transport)
+    def clipboard_info(self, timeout=30.0):
+        return get_clipboard_info(self.transport, timeout=timeout)
 
     def resume_hitl(self, display_id=0):
         self.guard.resume(display_id)
@@ -855,7 +1024,7 @@ class HarmonyDevice:
         if self.guard.is_dry_run:
             mgmt_actions.connect_wireless_argv(addr)
             return ActionResult(True, "connect_wireless", {"dry_run": True, "addr": addr})
-        res = mgmt_actions.connect_wireless(self.transport, addr)
+        res = mgmt_actions.connect_wireless(self.transport, addr, guard=self.guard)
         detail = {"addr": addr}
         if res and getattr(res, "stdout", "").strip():
             detail["output"] = res.stdout.strip()
@@ -866,7 +1035,7 @@ class HarmonyDevice:
         if self.guard.is_dry_run:
             mgmt_actions.disconnect_wireless_argv(addr)
             return ActionResult(True, "disconnect_wireless", {"dry_run": True, "addr": addr})
-        res = mgmt_actions.disconnect_wireless(self.transport, addr)
+        res = mgmt_actions.disconnect_wireless(self.transport, addr, guard=self.guard)
         detail = {"addr": addr}
         if res and getattr(res, "stdout", "").strip():
             detail["output"] = res.stdout.strip()
@@ -876,7 +1045,9 @@ class HarmonyDevice:
         self.guard.check_device_admin("install_app")
         return self._exec(
             "install_app",
-            lambda: app_actions.install_app(self.transport, path, replace),
+            lambda: app_actions.install_app(
+                self.transport, path, replace, guard=self.guard
+            ),
             path=path,
             replace=replace,
         )
@@ -885,7 +1056,7 @@ class HarmonyDevice:
         self.guard.check_device_admin("uninstall_app")
         return self._exec(
             "uninstall_app",
-            lambda: app_actions.uninstall_app(self.transport, bundle),
+            lambda: app_actions.uninstall_app(self.transport, bundle, guard=self.guard),
             bundle=bundle,
         )
 
@@ -899,7 +1070,9 @@ class HarmonyDevice:
         self.guard.check_device_admin("push_file")
         return self._exec(
             "push_file",
-            lambda: mgmt_actions.push_file(self.transport, local_path, remote_path),
+            lambda: mgmt_actions.push_file(
+                self.transport, local_path, remote_path, guard=self.guard
+            ),
             local=local_path,
             remote=remote_path,
         )
@@ -908,7 +1081,9 @@ class HarmonyDevice:
         self.guard.check_device_admin("pull_file")
         return self._exec(
             "pull_file",
-            lambda: mgmt_actions.pull_file(self.transport, remote_path, local_path),
+            lambda: mgmt_actions.pull_file(
+                self.transport, remote_path, local_path, guard=self.guard
+            ),
             remote=remote_path,
             local=local_path,
         )
@@ -920,7 +1095,9 @@ class HarmonyDevice:
         self.guard.check_device_admin("forward_port")
         return self._exec(
             "forward_port",
-            lambda: mgmt_actions.forward_port(self.transport, local, remote, reverse),
+            lambda: mgmt_actions.forward_port(
+                self.transport, local, remote, reverse, guard=self.guard
+            ),
             local=local,
             remote=remote,
             reverse=reverse,
@@ -930,7 +1107,9 @@ class HarmonyDevice:
         self.guard.check_device_admin("remove_port_forward")
         return self._exec(
             "remove_port_forward",
-            lambda: mgmt_actions.remove_port_forward(self.transport, local, remote),
+            lambda: mgmt_actions.remove_port_forward(
+                self.transport, local, remote, guard=self.guard
+            ),
             local=local,
             remote=remote,
         )

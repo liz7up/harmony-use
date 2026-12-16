@@ -2,7 +2,7 @@
 
 Bug reports, hardware observations, documentation fixes and small pull requests are welcome in English or Chinese. 欢迎使用中文提交反馈和贡献。
 
-Start with the [roadmap](README.md#roadmap) and [device matrix](docs/capability-matrix.md). For sensitive reports use [SECURITY.md](SECURITY.md).
+Start with the [changelog](CHANGELOG.md) and [device matrix](docs/capability-matrix.md). For sensitive reports use [SECURITY.md](SECURITY.md).
 
 ## Run locally
 

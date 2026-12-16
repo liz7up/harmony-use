@@ -76,6 +76,10 @@ class FakeHdcServer:
         self.echoed_banners: list[bytes] = []
         self.shell_handler = None
         self.drop_after_cmd = False
+        self.handshake_hook = None
+        self.global_cmd_handler = None
+        self._conn_count = 0
+        self._conn_lock = threading.Lock()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._sock.bind(("127.0.0.1", 0))
@@ -107,6 +111,11 @@ class FakeHdcServer:
     def _handle(self, cli: socket.socket):
         try:
             cli.settimeout(2.0)
+            with self._conn_lock:
+                conn_idx = self._conn_count
+                self._conn_count += 1
+            if self.handshake_hook is not None and self.handshake_hook(cli, conn_idx):
+                return
             hs_out = self.banner + b"\x11\x22\x33\x44" + b"\x00" * 28
             _send_frame(cli, hs_out)
             hs_in = _recv_frame(cli)
@@ -124,6 +133,10 @@ class FakeHdcServer:
                 # Simulate abrupt mid-flight disconnect via truncated frame
                 cli.sendall(struct.pack(">I", 100) + b"partial")
                 return
+
+            if self.global_cmd_handler is not None and not cmd_text.startswith(("shell ", "file ")):
+                if self.global_cmd_handler(cmd_text, cli):
+                    return
 
             if cmd_text == "list targets":
                 body = "\r\n".join(self.targets) + "\r\n" if self.targets else "[Empty]\r\n"
@@ -365,10 +378,11 @@ class HdcServerTransportTests(unittest.TestCase):
             with self.assertRaises(ValidationError):
                 tr.send_file(os.path.join(tmp, "empty.in"), "-bad")
 
-    def test_create_transport_default_cli_and_auto_fallback(self):
+    def test_create_transport_default_auto_and_fallback(self):
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("HARMONY_TRANSPORT", None)
-            self.assertEqual(resolve_transport_mode(), "cli")
+            self.assertEqual(resolve_transport_mode(), "auto")
+            self.assertEqual(resolve_transport_mode("cli"), "cli")
         with self.assertRaises(ValidationError):
             resolve_transport_mode("bogus")
 
@@ -398,6 +412,162 @@ class HdcServerTransportTests(unittest.TestCase):
         with self.assertRaises(TransportError):
             create_transport(hdc_path=hdc, transport="server", server_port=closed_port)
 
+
+    def test_global_command_errors_after_dispatch_do_not_fallback(self):
+        from harmony_use.transport import run_global_host_command
+        from harmony_use.transport.base import CommandResult
+
+        # Dispatch succeeded on server (command failed): auto must not replay via CLI
+        def server_fail(argv, **kwargs):
+            raise CommandExecutionError(
+                "hdc host command failed (1): tconn bad",
+                "tconn bad",
+                1,
+                "[Fail]Connect failed",
+                "",
+            )
+
+        with (
+            mock.patch("harmony_use.transport.run_server_global_command", side_effect=server_fail) as srv,
+            mock.patch("harmony_use.transport.run_hdc_global_command", side_effect=AssertionError("cli replay")) as cli,
+        ):
+            with self.assertRaises(CommandExecutionError):
+                run_global_host_command(["tconn", "bad"], transport="auto")
+        self.assertEqual(srv.call_count, 1)
+        cli.assert_not_called()
+
+        with (
+            mock.patch("harmony_use.transport.run_server_global_command", side_effect=TransportError("no server")),
+            mock.patch(
+                "harmony_use.transport.run_hdc_global_command",
+                return_value=CommandResult(0, "ok", ""),
+            ) as cli,
+        ):
+            result = run_global_host_command(["list", "targets"], transport="auto")
+        self.assertEqual(result.stdout, "ok")
+        cli.assert_called_once()
+
+        # list_targets only falls back pre-dispatch
+        with (
+            mock.patch("harmony_use.transport.list_server_targets", side_effect=CommandExecutionError("x", "list targets", 1, "[Fail]bad", "")),
+            mock.patch("harmony_use.transport.hdc.list_hdc_targets", side_effect=AssertionError("cli replay")),
+        ):
+            with self.assertRaises(CommandExecutionError):
+                from harmony_use.transport import list_targets
+
+                list_targets(transport="auto")
+
+    def test_global_commands_real_socket_pre_vs_post_dispatch_fallback(self):
+        import time as _time
+        from harmony_use.transport import (
+            list_targets,
+            run_global_host_command,
+            run_server_global_command,
+        )
+        from harmony_use.transport.base import CommandResult
+
+        # 1. Pre-dispatch bad handshake on conn #1 -> auto falls back to CLI
+        srv = FakeHdcServer()
+        try:
+            def bad_handshake(cli, idx):
+                if idx == 1:
+                    _send_frame(cli, b"NOT_HDC_XXXX")
+                    return True
+                return False
+
+            srv.handshake_hook = bad_handshake
+            with mock.patch(
+                "harmony_use.transport.run_hdc_global_command",
+                return_value=CommandResult(0, "cli-fallback", ""),
+            ) as cli_mock:
+                res = run_global_host_command(
+                    ["tconn", "192.0.2.9:5555"], transport="auto", server_port=srv.port
+                )
+            self.assertEqual(res.stdout, "cli-fallback")
+            cli_mock.assert_called_once()
+        finally:
+            srv.close()
+
+        # 2. Pre-dispatch handshake timeout reports min(connect_timeout, timeout) and falls back in auto
+        srv = FakeHdcServer()
+        try:
+            def hang_handshake(cli, idx):
+                if idx >= 1:
+                    _time.sleep(0.4)
+                    return True
+                return False
+
+            srv.handshake_hook = hang_handshake
+            with self.assertRaisesRegex(TransportError, r"0\.15s"):
+                run_server_global_command(
+                    ["tconn", "192.0.2.9:5555"], port=srv.port, timeout=0.15
+                )
+
+            srv._conn_count = 0
+            with mock.patch(
+                "harmony_use.transport.run_hdc_global_command",
+                return_value=CommandResult(0, "cli-timeout-fb", ""),
+            ) as cli_mock:
+                res = run_global_host_command(
+                    ["tconn", "192.0.2.9:5555"],
+                    transport="auto",
+                    server_port=srv.port,
+                    timeout=0.15,
+                )
+            self.assertEqual(res.stdout, "cli-timeout-fb")
+            cli_mock.assert_called_once()
+        finally:
+            srv.close()
+
+        # 3 & 4. Post-dispatch truncated disconnect and [Fail] response on tconn never replay CLI
+        srv = FakeHdcServer()
+        try:
+            srv.global_cmd_handler = lambda cmd, cli: (
+                cli.sendall(struct.pack(">I", 100) + b"partial") or True
+            )
+            with mock.patch(
+                "harmony_use.transport.run_hdc_global_command",
+                side_effect=AssertionError("cli replay"),
+            ):
+                with self.assertRaises(CommandExecutionError):
+                    run_global_host_command(
+                        ["tconn", "192.0.2.9:5555"], transport="auto", server_port=srv.port
+                    )
+
+            srv.global_cmd_handler = lambda cmd, cli: (
+                _send_frame(cli, b"[Fail]Connect failed\r\n") or True
+            )
+            with mock.patch(
+                "harmony_use.transport.run_hdc_global_command",
+                side_effect=AssertionError("cli replay"),
+            ):
+                with self.assertRaises(CommandExecutionError):
+                    run_global_host_command(
+                        ["tconn", "192.0.2.9:5555"], transport="auto", server_port=srv.port
+                    )
+
+            # 5 & 6. Post-dispatch [Fail] and truncated disconnect on list_targets never replay CLI
+            srv.global_cmd_handler = lambda cmd, cli: (
+                _send_frame(cli, b"[Fail]Server busy\r\n") or True
+            )
+            with mock.patch(
+                "harmony_use.transport.hdc.list_hdc_targets",
+                side_effect=AssertionError("cli replay"),
+            ):
+                with self.assertRaises(CommandExecutionError):
+                    list_targets(transport="auto", server_port=srv.port)
+
+            srv.global_cmd_handler = lambda cmd, cli: (
+                cli.sendall(struct.pack(">I", 100) + b"partial") or True
+            )
+            with mock.patch(
+                "harmony_use.transport.hdc.list_hdc_targets",
+                side_effect=AssertionError("cli replay"),
+            ):
+                with self.assertRaises(CommandExecutionError):
+                    list_targets(transport="auto", server_port=srv.port)
+        finally:
+            srv.close()
 
     def test_shell_batch_executes_in_single_server_roundtrip(self):
         tr = HdcServerTransport(port=self.server.port)

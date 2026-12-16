@@ -68,7 +68,7 @@ class ReleaseTests(unittest.TestCase):
                 connect.assert_not_called()
 
     def test_mcp_tool_counts_and_version_match_release(self):
-        self.assertEqual(__version__, "0.4.0")
+        self.assertEqual(__version__, "0.4.1")
         self.assertEqual(len(server.MCPServer().tool_list()), 34)
         self.assertEqual(len(server.MCPServer(allow_device_admin=True).tool_list()), 42)
 

@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.4.1 · 2026-12-16
+
+Sandboxed agent onboarding (`bridge`, `init workbuddy`), default `auto` transport, and compact MCP tool profile.
+
+### Added
+
+- `harmony-use bridge [--port PORT] [--connect ADDR ...] [--status] [--dry-run] [--json]` to inspect or start the local TCP HDC server from HiShell / user-domain shells without disturbing an already-healthy server (`--connect` requires `--allow-device-admin`; `--status` does not).
+- `harmony-use init workbuddy [--mode both|skill|mcp] [--transport server|auto|cli] [--profile compact|full]` to install the WorkBuddy skill (`devecocli` build + `harmony-use` device workflow) and atomically merge `harmony-use` into `~/.workbuddy/mcp.json` (preserving file permissions and forwarding `--server-port` / `--hdc` / `PYTHONPATH`).
+- MCP `--profile compact|full` (`HARMONY_MCP_PROFILE`) exposing 14/22 core tools in `compact` mode or 34/42 in `full` mode.
+
+### Changed & Fixed
+
+- `DEFAULT_TRANSPORT_MODE` flipped from `cli` to `auto`; `auto` falls back to `cli` only during connection/handshake and never replays global server commands after dispatch (including `list_targets` `[Fail]` responses).
+- `doctor` detects sandboxed UDS `-13` environments (excluding HiShell `hishell_hap` / `CLAUDE_SESSION_ID` false positives) and running TCP bridges to surface direct `harmony-use bridge` next steps.
+
 ## 0.4.0 · 2026-12-15
 
 Semantic locators, auto-wait assertions, whole-value verified input, bounded container scrolling, opt-in failure capture, and atomic same-display `observe`.

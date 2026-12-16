@@ -1,10 +1,10 @@
 # harmony-use
 
-Use Python, the command line or a local MCP server to inspect and automate HarmonyOS devices over authorized HDC. The core runs on Python 3.10+ with no required third-party runtime packages. The optional `vision` extra adds Pillow for image annotations, crops and comparisons.
+Use Python, the command line or a local MCP server to inspect and automate HarmonyOS PC, tablet and phone devices over authorized HDC. The core runs on Python 3.10+ with no required third-party runtime packages. The optional `vision` extra adds Pillow for image annotations, crops and comparisons.
 
-## First capture
+## First capture & WorkBuddy HarmonyOS setup
 
-Connect one authorized device and check the selected model before saving the screen.
+Connect one authorized device and check the selected model before saving the screen (default `--transport auto` probes any running local TCP HDC server before falling back to `cli`):
 
 ```sh
 python -m pip install harmony-use
@@ -12,7 +12,9 @@ harmony-use doctor
 harmony-use screenshot --out shot.jpeg
 ```
 
-With multiple devices, specify `--target TARGET_ID` on each command, or in a single MCP session use `list_targets`, `select_target`, and per-call `target`. Start an MCP stdio server with `harmony-use-mcp --dry-run`. This prevents input injection while allowing device observations. Review any screenshots, UI text and device identifiers before sharing them with a client.
+For **WorkBuddy on HarmonyOS PC** (where sandboxed shells hit UDS `ret:-13`), run `harmony-use bridge` once in HiShell (user domain), then run `harmony-use init workbuddy` to install the WorkBuddy Skill and compact MCP entry.
+
+With multiple devices, specify `--target TARGET_ID` on each command, or in a single MCP session use `list_targets`, `select_target`, and per-call `target`. Start an MCP stdio server with `harmony-use-mcp --dry-run` (or `--profile compact` for 14/22 core tools). Review any screenshots, UI text and device identifiers before sharing them with a client.
 
 ## Semantic locators & `observe`
 

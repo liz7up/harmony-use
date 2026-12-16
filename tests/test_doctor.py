@@ -8,12 +8,12 @@ import sys
 import unittest
 from contextlib import redirect_stdout
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import mock_open, patch
 
 from harmony_use.cli import main
 from harmony_use.device import HarmonyDevice
 from harmony_use.doctor import diagnose
-from harmony_use.errors import HarmonyUseError
+from harmony_use.errors import CommandExecutionError, HarmonyUseError
 from harmony_use.transport import CommandResult
 from tests.mock_transport import MockTransport
 
@@ -41,6 +41,7 @@ class DoctorTests(unittest.TestCase):
         self.targets = mock("list_targets", ["phone"])
         self.verbose = mock("run_global_host_command", CommandResult(0, "", ""))
         self.connect = mock("connect", self.device)
+        self.probe_tcp = mock("_probe_tcp_server", None)
 
     def cli(self, *args):
         out = io.StringIO()
@@ -103,13 +104,84 @@ class DoctorTests(unittest.TestCase):
 
     def test_missing_hdc(self):
         self.hdc.side_effect = HarmonyUseError("missing")
-        code, output = self.cli("--json", "doctor")
+        code, output = self.cli("--json", "--transport", "cli", "doctor")
         self.assertEqual(code, 1)
         report = json.loads(output)
         self.assertFalse(report["ok"])
         self.assertIn("HARMONY_HDC_PATH", check(report, "hdc")["hint"])
         self.targets.assert_not_called()
         self.connect.assert_not_called()
+
+    def test_auto_mode_missing_hdc_and_unreachable_server_fails(self):
+        self.hdc.side_effect = HarmonyUseError("missing")
+        self.targets.side_effect = HarmonyUseError("no server")
+        report = diagnose(transport="auto")
+        self.assertFalse(report["ok"])
+        self.assertEqual(check(report, "hdc")["status"], "warn")
+        self.assertEqual(check(report, "targets")["status"], "fail")
+
+    def test_sandbox_and_cli_tcp_server_hints(self):
+        self.targets.return_value = []
+        with (
+            patch("harmony_use.doctor._probe_tcp_server", return_value=None),
+            patch("harmony_use.doctor._is_sandboxed_env", return_value=True),
+        ):
+            sb_report = diagnose(transport="auto")
+        self.assertFalse(sb_report["ok"])
+        self.assertIn("harmony-use bridge", check(sb_report, "targets")["hint"])
+
+        with patch("harmony_use.doctor._probe_tcp_server", return_value=18710):
+            cli_report = diagnose(transport="cli")
+        self.assertFalse(cli_report["ok"])
+        self.assertIn("18710", check(cli_report, "targets")["hint"])
+        self.assertIn("--transport server", check(cli_report, "targets")["hint"])
+
+    def test_uds_failure_surfaces_sandbox_hint_and_hishell_is_not_sandboxed(self):
+        from harmony_use.doctor import _is_sandboxed_env
+
+        error = CommandExecutionError(
+            "hdc list targets failed",
+            "hdc list targets",
+            1,
+            "[Fail]Bind uds addr fail! ret:-13",
+            "",
+        )
+        self.targets.side_effect = error
+        report = diagnose(transport="auto")
+        self.assertFalse(report["ok"])
+        self.assertIn("harmony-use bridge", check(report, "targets")["hint"])
+
+        with patch("builtins.open", mock_open(read_data="u:r:hishell_hap:s0")):
+            self.assertFalse(_is_sandboxed_env())
+        with patch("builtins.open", mock_open(read_data="u:r:develop_tools_hap:s0")):
+            self.assertTrue(_is_sandboxed_env())
+
+        # Generic list_targets error in sandbox without TCP server surfaces bridge hint
+        self.targets.side_effect = HarmonyUseError("missing")
+        with (
+            patch("harmony_use.doctor._is_sandboxed_env", return_value=True),
+            patch("harmony_use.doctor._probe_tcp_server", return_value=None),
+        ):
+            sb_err = diagnose(transport="auto")
+        self.assertFalse(sb_err["ok"])
+        self.assertIn("harmony-use bridge", check(sb_err, "targets")["hint"])
+
+        with (
+            patch("harmony_use.doctor._is_sandboxed_env", return_value=True),
+            patch("harmony_use.doctor._probe_tcp_server", return_value=18710),
+        ):
+            non_sb_err = diagnose(transport="auto")
+        self.assertFalse(non_sb_err["ok"])
+        self.assertIn("Check hdc list targets -v", check(non_sb_err, "targets")["hint"])
+
+        # CLAUDE_SESSION_ID alone must not trigger sandbox detection; WORKBUDDY/CODEBUDDY do
+        with patch("builtins.open", side_effect=OSError("no proc")):
+            with patch.dict(os.environ, {"CLAUDE_SESSION_ID": "1"}, clear=True):
+                self.assertFalse(_is_sandboxed_env())
+            with patch.dict(os.environ, {"WORKBUDDY_SESSION_ID": "1"}, clear=True):
+                self.assertTrue(_is_sandboxed_env())
+            with patch.dict(os.environ, {"CODEBUDDY_SESSION_ID": "1"}, clear=True):
+                self.assertTrue(_is_sandboxed_env())
 
     def test_wrong_hdc_path_reports_actual_binary(self):
         os.environ["HARMONY_HDC_PATH"] = "/missing/hdc"

@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from typing import Optional
 
-from harmony_use.errors import TransportError, ValidationError
+from harmony_use.errors import CommandExecutionError, TransportError, ValidationError
 
 from .base import (
     CommandResult,
@@ -28,7 +28,7 @@ from .hdc_server import (
 from .trace import emit_trace, trace_enabled
 
 VALID_TRANSPORT_MODES = {"cli", "auto", "server"}
-DEFAULT_TRANSPORT_MODE = "cli"  # v0.3.0 default; flip to auto in v0.3.1 after dogfooding
+DEFAULT_TRANSPORT_MODE = "auto"
 
 
 def resolve_transport_mode(transport: Optional[str] = None) -> str:
@@ -102,6 +102,8 @@ def list_targets(
         return list_server_targets(host=server_host, port=server_port)
     try:
         return list_server_targets(host=server_host, port=server_port)
+    except CommandExecutionError:
+        raise
     except (TransportError, OSError):
         return _hdc.list_hdc_targets(hdc_path)
 
@@ -137,6 +139,8 @@ def run_global_host_command(
             timeout=timeout,
             check=check,
         )
+    except CommandExecutionError:
+        raise
     except (TransportError, OSError):
         return run_hdc_global_command(
             argv, hdc_path=hdc_path, timeout=timeout, check=check

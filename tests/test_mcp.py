@@ -567,6 +567,31 @@ class McpTests(unittest.TestCase):
         mismatch = self.request("tools/call", params={"name": "get_device_info", "arguments": {"target": "other:9999"}})["result"]
         self.assertTrue(mismatch["isError"])
 
+    def test_mcp_compact_profile_filtering_and_rejection_before_device_io(self):
+        factory = mock.Mock()
+        compact = MCPServer(device_factory=factory, profile="compact")
+        names = [t["name"] for t in compact.tool_list()]
+        self.assertEqual(len(names), 14)
+        self.assertIn("observe", names)
+        self.assertNotIn("zoom_screenshot", names)
+
+        compact_admin = MCPServer(
+            device_factory=factory, allow_device_admin=True, profile="compact"
+        )
+        self.assertEqual(len(compact_admin.tool_list()), 22)
+
+        res = compact.handle(
+            {"id": 1, "method": "tools/call", "params": {"name": "zoom_screenshot", "arguments": {"x": 0, "y": 0, "width": 10, "height": 10}}}
+        )["result"]
+        self.assertTrue(res["isError"])
+        self.assertIn("compact", res["content"][0]["text"])
+        factory.assert_not_called()
+
+        from harmony_use.errors import ValidationError
+
+        with self.assertRaises(ValidationError):
+            MCPServer(profile="bogus")
+
 
 if __name__ == "__main__":
     unittest.main()

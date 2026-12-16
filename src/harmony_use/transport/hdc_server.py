@@ -1144,50 +1144,123 @@ class HdcServerTransport:
             )
 
 
-def list_server_targets(
+def _exchange_server_global_command(
+    cmd_str: str,
+    *,
+    op_name: str,
     host: Optional[str] = None,
     port: Optional[int] = None,
     connect_timeout: float = 1.0,
-) -> list[str]:
-    """List HDC targets directly from a running local HDC server."""
+    timeout: float = 30.0,
+) -> tuple[CommandResult, float]:
+    """Open a one-shot server channel, send a global command, and preserve pre/post-dispatch semantics."""
     chosen_host = host or DEFAULT_HDC_HOST
     srv_host, srv_port, _ = discover_hdc_server(
         host=chosen_host, explicit_port=port, timeout=connect_timeout
     )
     started = time.perf_counter()
-    sock = socket.create_connection((srv_host, srv_port), timeout=connect_timeout)
+    handshake_timeout = min(connect_timeout, timeout)
+    sock = socket.create_connection((srv_host, srv_port), timeout=handshake_timeout)
+    dispatched = False
     try:
-        sock.settimeout(connect_timeout)
+        sock.settimeout(handshake_timeout)
         hs = _recv_frame(sock)
         if not hs or len(hs) < 12 or not hs.startswith(HDC_BANNER_PREFIX):
             raise TransportError("unexpected hdc server handshake")
         _send_frame(sock, hs[:12] + (b"\x00" * 32))
-        sock.settimeout(10.0)
-        _send_frame(sock, b"list targets\x00")
+        sock.settimeout(timeout)
+        dispatched = True
+        _send_frame(sock, cmd_str.encode("utf-8") + b"\x00")
         chunks = bytearray()
         while True:
             frame = _recv_frame(sock)
             if frame is None:
                 break
             chunks.extend(frame)
-        text = normalize_text(bytes(chunks))
+        return CommandResult(0, normalize_text(bytes(chunks)), ""), started
+    except socket.timeout as exc:
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        if not dispatched:
+            emit_trace(
+                "server",
+                op_name,
+                elapsed_ms,
+                cmd=cmd_str,
+                error=f"handshake timed out after {handshake_timeout}s",
+            )
+            raise TransportError(
+                f"hdc server handshake timed out after {handshake_timeout}s"
+            ) from exc
         emit_trace(
             "server",
-            "list_targets",
-            (time.perf_counter() - started) * 1000.0,
-            cmd="list targets",
-            rc=0,
+            op_name,
+            elapsed_ms,
+            cmd=cmd_str,
+            error=f"timed out after {timeout}s",
         )
-        return [
-            line.strip()
-            for line in text.splitlines()
-            if line.strip() and line.strip().lower() != "[empty]"
-        ]
+        raise CommandExecutionError(
+            f"hdc server command timed out after {timeout}s",
+            cmd_str,
+            None,
+        ) from exc
+    except (OSError, TransportError) as exc:
+        emit_trace(
+            "server",
+            op_name,
+            (time.perf_counter() - started) * 1000.0,
+            cmd=cmd_str,
+            error=str(exc),
+        )
+        if not dispatched:
+            raise
+        raise CommandExecutionError(
+            f"hdc server communication failed: {exc}",
+            cmd_str,
+            1,
+        ) from exc
     finally:
         try:
             sock.close()
         except OSError:
             pass
+
+
+def list_server_targets(
+    host: Optional[str] = None,
+    port: Optional[int] = None,
+    connect_timeout: float = 1.0,
+) -> list[str]:
+    """List HDC targets directly from a running local HDC server."""
+    result, started = _exchange_server_global_command(
+        "list targets",
+        op_name="list_targets",
+        host=host,
+        port=port,
+        connect_timeout=connect_timeout,
+        timeout=10.0,
+    )
+    failed = has_hdc_fail(result)
+    emit_trace(
+        "server",
+        "list_targets",
+        (time.perf_counter() - started) * 1000.0,
+        rc=1 if failed else 0,
+        cmd="list targets",
+    )
+    if failed:
+        raise CommandExecutionError(
+            "hdc list targets failed",
+            "hdc list targets",
+            1,
+            result.stdout,
+            result.stderr,
+        )
+    return [
+        line.strip()
+        for line in result.stdout.splitlines()
+        if line.strip() and line.strip().lower() != "[empty]"
+    ]
+
 
 def run_server_global_command(
     argv: Sequence[str],
@@ -1202,58 +1275,14 @@ def run_server_global_command(
     if not parts:
         raise ValidationError("host_command argv must not be empty")
     cmd_str = _format_host_command(parts)
-    chosen_host = host or DEFAULT_HDC_HOST
-    srv_host, srv_port, _ = discover_hdc_server(
-        host=chosen_host, explicit_port=port, timeout=connect_timeout
+    result, started = _exchange_server_global_command(
+        cmd_str,
+        op_name="host_command",
+        host=host,
+        port=port,
+        connect_timeout=connect_timeout,
+        timeout=timeout,
     )
-    started = time.perf_counter()
-    sock = socket.create_connection((srv_host, srv_port), timeout=min(connect_timeout, timeout))
-    try:
-        sock.settimeout(min(connect_timeout, timeout))
-        hs = _recv_frame(sock)
-        if not hs or len(hs) < 12 or not hs.startswith(HDC_BANNER_PREFIX):
-            raise TransportError("unexpected hdc server handshake")
-        _send_frame(sock, hs[:12] + (b"\x00" * 32))
-        sock.settimeout(timeout)
-        _send_frame(sock, cmd_str.encode("utf-8") + b"\x00")
-        chunks = bytearray()
-        while True:
-            frame = _recv_frame(sock)
-            if frame is None:
-                break
-            chunks.extend(frame)
-        result = CommandResult(0, normalize_text(bytes(chunks)), "")
-    except socket.timeout as exc:
-        emit_trace(
-            "server",
-            "host_command",
-            (time.perf_counter() - started) * 1000.0,
-            cmd=cmd_str,
-            error=f"timed out after {timeout}s",
-        )
-        raise CommandExecutionError(
-            f"hdc server command timed out after {timeout}s",
-            cmd_str,
-            None,
-        ) from exc
-    except (OSError, TransportError) as exc:
-        emit_trace(
-            "server",
-            "host_command",
-            (time.perf_counter() - started) * 1000.0,
-            cmd=cmd_str,
-            error=str(exc),
-        )
-        raise CommandExecutionError(
-            f"hdc server communication failed: {exc}",
-            cmd_str,
-            1,
-        ) from exc
-    finally:
-        try:
-            sock.close()
-        except OSError:
-            pass
     if has_hdc_fail(result):
         result = CommandResult(1, result.stdout, result.stderr)
     emit_trace(

@@ -8,12 +8,14 @@ import shlex
 from pathlib import Path
 
 from harmony_use import __version__
+from harmony_use.bridge import SANDBOX_UDS_MARKERS
 from harmony_use.device import connect
 from harmony_use.errors import DeviceNotFoundError, HarmonyUseError
 from harmony_use.models import SafetyConfig
 from harmony_use.perception.vision import _require_pillow
 from harmony_use.probe.probes import HELPER_ENV, helper_spec
 from harmony_use.transport import (
+    discover_hdc_server,
     list_targets,
     resolve_transport_mode,
     run_global_host_command,
@@ -30,12 +32,56 @@ _AUTHORIZE = (
 )
 _SERVER = (
     "Check the running HDC server and --server-port (local HDC server TCP port, not "
-    "the device --target port), or start: hdc -m -s ::ffff:127.0.0.1:8710 (or 18710 on HarmonyOS PC)."
+    "the device --target port), or run: harmony-use bridge (in HiShell / user domain)."
 )
 _SERVER_NO_TARGETS = (
     "Connect a target with: harmony-use --allow-device-admin --transport server "
     "connect <ip:port> (or hdc tconn <ip:port>)."
 )
+_SANDBOX_HINT = (
+    "Sandboxed shell detected (CLI hdc UDS bind fails with -13). "
+    "Run 'harmony-use bridge' in HiShell (user domain) to start the local TCP HDC server, "
+    "then retry with --transport server."
+)
+
+
+def _is_sandboxed_env() -> bool:
+    if any(
+        os.environ.get(var)
+        for var in ("CODEBUDDY_SESSION_ID", "WORKBUDDY_SESSION_ID")
+    ):
+        return True
+    try:
+        with open("/proc/self/attr/current", "r", encoding="utf-8", errors="ignore") as f:
+            context = f.read()
+            if "develop_tools_hap" in context and "hishell_hap" not in context:
+                return True
+    except OSError:
+        pass
+    return False
+
+
+def _is_sandbox_uds_error(exc) -> bool:
+    text = " ".join(
+        str(part or "")
+        for part in (
+            str(exc),
+            getattr(exc, "command", ""),
+            getattr(exc, "stdout", ""),
+            getattr(exc, "stderr", ""),
+        )
+    ).lower()
+    return any(marker in text for marker in SANDBOX_UDS_MARKERS)
+
+
+def _probe_tcp_server(server_port=None):
+    try:
+        _host, port, _banner = discover_hdc_server(
+            explicit_port=server_port, timeout=0.2
+        )
+        return port
+    except (HarmonyUseError, OSError):
+        return None
 
 
 def _connection_hint(options, target):
@@ -275,15 +321,19 @@ def diagnose(
     try:
         targets = list_targets(**options)
         report["targets"] = [validate_target(t) for t in targets]
-    except (HarmonyUseError, OSError):
-        add(
-            "targets",
-            "fail",
-            "HDC server unreachable" if mode == "server" else "Cannot list HDC targets",
-            _SERVER
-            if mode == "server"
-            else "Check hdc list targets -v and the HDC installation.",
-        )
+    except (HarmonyUseError, OSError) as exc:
+        if mode == "server":
+            detail = "HDC server unreachable"
+            hint = _SERVER
+        elif _is_sandbox_uds_error(exc) or (
+            _is_sandboxed_env() and _probe_tcp_server(server_port) is None
+        ):
+            detail = "No connected HDC targets (sandboxed CLI hdc restricted)"
+            hint = _SANDBOX_HINT
+        else:
+            detail = "Cannot list HDC targets"
+            hint = "Check hdc list targets -v and the HDC installation."
+        add("targets", "fail", detail, hint)
         return report
 
     def command(name, chosen):
@@ -299,18 +349,40 @@ def diagnose(
         return shlex.join(args)
 
     if not targets or (requested and requested not in targets):
+        hint = _connection_hint(options, requested)
         if mode == "server" and not targets and not requested:
             detail = "HDC server reachable, but 0 connected targets"
-            hint = _connection_hint(options, requested)
             if hint == _AUTHORIZE:
                 hint = f"{_SERVER_NO_TARGETS} {_AUTHORIZE}"
+        elif mode == "auto" and not targets and not requested and hint == _AUTHORIZE:
+            tcp_port = _probe_tcp_server(server_port)
+            if tcp_port is not None:
+                detail = "HDC server reachable, but 0 connected targets"
+                hint = f"{_SERVER_NO_TARGETS} {_AUTHORIZE}"
+            elif _is_sandboxed_env():
+                detail = "No connected HDC targets (sandboxed CLI hdc restricted)"
+                hint = _SANDBOX_HINT
+            else:
+                detail = "No connected HDC targets"
+        elif mode == "cli" and not targets and not requested and hint == _AUTHORIZE:
+            tcp_port = _probe_tcp_server(server_port)
+            if tcp_port is not None:
+                detail = "No connected HDC targets via CLI"
+                hint = (
+                    f"A local TCP HDC server is running on port {tcp_port}; "
+                    "retry with --transport server (or default auto)."
+                )
+            elif _is_sandboxed_env():
+                detail = "No connected HDC targets (sandboxed CLI hdc restricted)"
+                hint = _SANDBOX_HINT
+            else:
+                detail = "No connected HDC targets"
         else:
             detail = (
                 f"Requested target {requested!r} is not connected"
                 if requested
                 else "No connected HDC targets"
             )
-            hint = _connection_hint(options, requested)
         add("targets", "fail", detail, hint)
         report["next_steps"] = [command("doctor", t) for t in targets]
         return report

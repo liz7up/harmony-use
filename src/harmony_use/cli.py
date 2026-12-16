@@ -182,7 +182,36 @@ def build_parser():
         "doctor",
         help="Diagnose HDC, device access and optional features without injecting input",
     )
-    add_sub("mcp")
+    mcp_cmd = add_sub("mcp")
+    mcp_cmd.add_argument(
+        "--profile",
+        choices=["full", "compact"],
+        default=None,
+        help="Tool profile: 'full' (34/42 tools) or 'compact' (14/22 core tools)",
+    )
+
+    bridge_cmd = add_sub(
+        "bridge",
+        help="Start or inspect the local TCP HDC server for sandboxed clients (run in HiShell)",
+    )
+    bridge_cmd.add_argument("--port", type=int, default=None, help="TCP port (default 18710 on PC, 8710 otherwise)")
+    bridge_cmd.add_argument("--connect", action="append", default=[], metavar="ADDR", help="Wireless target <host:port> to tconn after bridge starts (repeatable)")
+    bridge_cmd.add_argument("--status", action="store_true", help="Only inspect whether a TCP HDC server is running")
+
+    init_cmd = add_sub(
+        "init",
+        help="Configure harmony-use skill/MCP for supported agent clients",
+    )
+    init_sub = init_cmd.add_subparsers(dest="init_client", required=True)
+    wb_init = init_sub.add_parser(
+        "workbuddy",
+        parents=[sub_globals],
+        allow_abbrev=False,
+        help="Install WorkBuddy skill and/or merge harmony-use into ~/.workbuddy/mcp.json",
+    )
+    wb_init.add_argument("--mode", choices=["both", "skill", "mcp"], default="both")
+    wb_init.add_argument("--profile", choices=["compact", "full"], default="compact")
+    wb_init.add_argument("--workbuddy-dir", default=None, help="Override ~/.workbuddy directory")
 
     probe = add_sub("probe")
     probe.add_argument("--level", choices=["L0", "L1", "L2"], default="L0")
@@ -493,6 +522,7 @@ def main(argv=None):
         from harmony_use.transport import list_targets, run_global_host_command
 
         default_target = (args.target or os.environ.get("HARMONY_TARGET") or "").strip() or None
+        profile = args.profile or os.environ.get("HARMONY_MCP_PROFILE", "").strip().lower() or "full"
         MCPServer(
             device_factory=lambda target=None: connect(
                 args.target if target is None else target,
@@ -507,6 +537,7 @@ def main(argv=None):
             ),
             default_target=default_target,
             list_targets_fn=lambda: list_targets(args.hdc, **connect_kwargs),
+            profile=profile,
         ).serve()
         return 0
 
@@ -586,6 +617,38 @@ def main(argv=None):
             )
             emit(report if args.json else format_report(report), args.json)
             return 0 if report["ok"] else 1
+        if command == "bridge":
+            from harmony_use.bridge import ensure_bridge, format_bridge_report
+
+            port = args.port if args.port is not None else args.server_port
+            report = ensure_bridge(
+                port=port,
+                hdc_path=args.hdc,
+                connect_addrs=args.connect,
+                guard=SafetyGuard(safety),
+                status_only=args.status,
+                dry_run=safety.dry_run,
+            )
+            emit(report if args.json else format_bridge_report(report), args.json)
+            return 0 if report["ok"] else 1
+        if command == "init":
+            if args.init_client == "workbuddy":
+                from harmony_use.init_client import format_init_workbuddy_report, init_workbuddy
+
+                report = init_workbuddy(
+                    workbuddy_dir=args.workbuddy_dir,
+                    mode=args.mode,
+                    transport=args.transport or "server",
+                    profile=args.profile,
+                    allow_device_admin=safety.allow_device_admin,
+                    hitl_guard=safety.hitl_guard,
+                    dry_run=safety.dry_run,
+                    server_port=args.server_port,
+                    hdc_path=args.hdc,
+                )
+                emit(report if args.json else format_init_workbuddy_report(report), args.json)
+                return 0 if report["ok"] else 1
+            raise ValidationError(f"unsupported init client: {args.init_client}")
         if command == "devices":
             from harmony_use.transport import list_targets
 

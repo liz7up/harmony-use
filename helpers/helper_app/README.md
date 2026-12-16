@@ -95,7 +95,7 @@ Stop automation, check the target and select
 blocks restoration. Closing the window, process death or timeout loses the
 snapshot. A restore creates a new clipboard entry owned by the helper.
 The check and write are separate system calls, so avoid concurrent copies.
-See the [input modes](../../README.md#helper-app-probes--clipboard).
+Input modes share `--mode auto|uitest|paste|paste_restore` across SDK, CLI, and MCP (`HARMONY_CLIPBOARD_HELPER=bundle/ability` opts `auto` into paste; `off` disables discovery).
 
 ## Probe surface contract
 

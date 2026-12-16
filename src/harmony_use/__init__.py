@@ -1,6 +1,6 @@
 """Computer-use toolkit for HarmonyOS PC, tablet, and phone."""
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 from .adapters import AnthropicComputerAdapter, OpenAICUAAdapter
 from .device import HarmonyDevice, connect

@@ -799,6 +799,27 @@ ADMIN_TOOLS = frozenset(
     }
 )
 
+COMPACT_TOOLS = frozenset(
+    {
+        "list_targets",
+        "select_target",
+        "get_device_info",
+        "observe",
+        "screenshot",
+        "click",
+        "click_element",
+        "fill_element",
+        "scroll_into_view",
+        "press_key",
+        "type_text",
+        "focus_window",
+        "launch_app",
+        "wait_for_element",
+    }
+)
+
+VALID_MCP_PROFILES = ("full", "compact")
+
 
 def _factory_accepts_target(factory) -> bool:
     try:
@@ -823,7 +844,13 @@ class MCPServer:
         global_command_runner=None,
         default_target=None,
         list_targets_fn=None,
+        profile="full",
     ):
+        if profile not in VALID_MCP_PROFILES:
+            raise ValidationError(
+                f"MCP profile must be one of {VALID_MCP_PROFILES} (got {profile!r})"
+            )
+        self._profile = profile
         self._device = device
         self._device_factory = device_factory
         self._factory_accepts_target = (
@@ -910,7 +937,12 @@ class MCPServer:
         return [
             {"name": name, "description": description, "inputSchema": schema}
             for name, description, schema in TOOLS
-            if self._allow_device_admin or name not in ADMIN_TOOLS
+            if (self._allow_device_admin or name not in ADMIN_TOOLS)
+            and (
+                self._profile == "full"
+                or name in COMPACT_TOOLS
+                or name in ADMIN_TOOLS
+            )
         ]
 
     def _run_wireless_global(self, action_name, cmd_argv, addr):
@@ -927,6 +959,15 @@ class MCPServer:
             raise BlockedActionError(
                 f"device admin tool '{name}' is disabled "
                 "(pass --allow-device-admin or set HARMONY_ALLOW_DEVICE_ADMIN=1)"
+            )
+        if (
+            self._profile == "compact"
+            and name not in COMPACT_TOOLS
+            and name not in ADMIN_TOOLS
+            and name in _SCHEMAS
+        ):
+            raise ValueError(
+                f"tool {name!r} is not enabled in MCP profile 'compact' (restart with --profile full)"
             )
         arguments = {} if args is None else args
         _validate_arguments(name, arguments)
@@ -1501,6 +1542,12 @@ def build_parser():
     parser.add_argument("--allow-blocked-keys", action="store_true")
     parser.add_argument("--allow-device-admin", action="store_true")
     parser.add_argument("--hitl-guard", action="store_true")
+    parser.add_argument(
+        "--profile",
+        choices=["full", "compact"],
+        default=None,
+        help="Tool profile: 'full' (34/42 tools) or 'compact' (14/22 core tools)",
+    )
     return parser
 
 
@@ -1523,6 +1570,7 @@ def main(argv=None):
     if args.server_port is not None:
         connect_kwargs["server_port"] = args.server_port
     default_target = (args.target or os.environ.get("HARMONY_TARGET") or "").strip() or None
+    profile = args.profile or os.environ.get("HARMONY_MCP_PROFILE", "").strip().lower() or "full"
     MCPServer(
         device_factory=lambda target=None: connect(
             args.target if target is None else target, args.hdc, safety, **connect_kwargs
@@ -1534,6 +1582,7 @@ def main(argv=None):
         ),
         default_target=default_target,
         list_targets_fn=lambda: list_targets(args.hdc, **connect_kwargs),
+        profile=profile,
     ).serve()
     return 0
 

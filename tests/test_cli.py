@@ -28,8 +28,16 @@ class CliTests(unittest.TestCase):
         )
 
     def test_devices_without_target_resolution(self):
-        with mock.patch(
-            "harmony_use.transport.hdc.list_hdc_targets", return_value=["a", "b"]
+        from harmony_use.errors import TransportError
+
+        with (
+            mock.patch(
+                "harmony_use.transport.list_server_targets",
+                side_effect=TransportError("no server"),
+            ),
+            mock.patch(
+                "harmony_use.transport.hdc.list_hdc_targets", return_value=["a", "b"]
+            ),
         ):
             code, out = self.run_cli(["devices"])
         self.assertEqual(code, 0)
@@ -421,6 +429,70 @@ class CliTests(unittest.TestCase):
                 code, out = self.run_cli(["disconnect", "192.0.2.5:5555", "--json"])
             self.assertEqual(code, 0, out)
             self.assertEqual(global_mock.call_args.args[0], ["tconn", "192.0.2.5:5555", "-remove"])
+
+    def test_bridge_connect_requires_admin_and_init_passes_port_and_hdc(self):
+        import os
+        import tempfile
+
+        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+            code, _ = self.run_cli(["bridge", "--connect", "192.0.2.9:5555"])
+        self.assertEqual(code, 2)
+        self.assertIn("--allow-device-admin", stderr.getvalue())
+
+        with mock.patch(
+            "harmony_use.bridge.bridge_status",
+            return_value={"running": False, "host": "127.0.0.1", "port": None, "targets": [], "error": "down"},
+        ):
+            code, out = self.run_cli(["bridge", "--status", "--connect", "192.0.2.9:5555", "--json"])
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["connected"], [])
+
+        with (
+            mock.patch("harmony_use.bridge.ensure_bridge", return_value={"ok": True, "running": True, "port": 8710, "targets": [], "connected": []}) as ensure,
+            mock.patch("harmony_use.bridge.format_bridge_report", return_value="ok"),
+        ):
+            code, out = self.run_cli(
+                ["--allow-device-admin", "bridge", "--connect", "192.0.2.9:5555", "--json"]
+            )
+            self.assertEqual(code, 0, out)
+            self.assertEqual(ensure.call_args.kwargs["connect_addrs"], ["192.0.2.9:5555"])
+            self.assertIsNotNone(ensure.call_args.kwargs["guard"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch(
+                    "harmony_use.init_client.bridge_status",
+                    return_value={"running": True, "host": "127.0.0.1", "port": 18710, "targets": ["pc:1"], "error": None},
+                ),
+                contextlib.redirect_stdout(io.StringIO()) as stdout,
+            ):
+                code = main(
+                    [
+                        "--server-port",
+                        "18710",
+                        "--hdc",
+                        "/opt/hdc",
+                        "init",
+                        "workbuddy",
+                        "--workbuddy-dir",
+                        tmp,
+                        "--json",
+                    ]
+                )
+            self.assertEqual(code, 0)
+            report = json.loads(stdout.getvalue())
+            self.assertIn("--server-port", report["mcp_entry"]["args"])
+            self.assertIn("18710", report["mcp_entry"]["args"])
+            self.assertIn("--hdc", report["mcp_entry"]["args"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                code, _ = self.run_cli(
+                    ["init", "workbuddy", "--server-port", "70000", "--workbuddy-dir", tmp]
+                )
+            self.assertEqual(code, 2)
+            self.assertIn("server_port", stderr.getvalue())
+            self.assertEqual(os.listdir(tmp), [])
 
     def test_screenshot_path_alias_matches_out(self):
         import os

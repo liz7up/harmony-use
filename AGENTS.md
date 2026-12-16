@@ -1,6 +1,6 @@
 # Agent memory — harmony-use
 
-## Product direction (2026-12-13, [roadmap](README.md#roadmap))
+## Product direction (2026-12-13, [changelog](CHANGELOG.md))
 
 - Build reliable HarmonyOS automation for developers, testers and AI agents. Share behavior across SDK, CLI and MCP. Keep the core stdlib-only and extensions optional. Separate command dispatch from evidence of success.
 - v0.3.0 public release priorities, in order: focus verification and diagnostics, fresh element resolution, phone L1 and compatibility data, setup diagnostics and first-run flow, then docs, examples, privacy review and distribution. Socket transport and device management already landed.

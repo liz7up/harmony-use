@@ -214,7 +214,7 @@ Client -> Server: exact 12B server banner + 32B UTF-8 connectKey (zero-padded)
 - **`uitest inputText` ASCII letters are captured by the active Chinese IME composition.** Injecting `huabc123` reproducibly produced `换成23` in the target field: the letters were eaten as pinyin composition and the digit `1` committed candidate #1 (`换成`); only trailing digits landed. UTF-8 Chinese text round-trips fine. Consequence: never type ASCII credentials/URLs/commands into ArkUI fields via inputText on a Chinese-IME system — use clipboard paste mode instead.
 - **keyevent delivery verified (`PROBE_KEY:code=2017`)**: on fresh launch with `defaultFocus(true)`, `uinput -K` key `a` immediately reached the helper app (`code=2017`). The earlier `unknown` verdict occurred because ArkUI `Text` with `.focusable(true)` does not take focus on click without `.focusOnTouch(true)` after `TextInput` steals focus (fixed in `helpers/helper_app/.../Index.ets`).
 
-## Addendum 2026-12-12 — clipboard preservation ([README](../README.md#optional-clipboard-restoration))
+## Addendum 2026-12-12 — clipboard preservation ([Helper guide](../helpers/helper_app/README.md#foreground-clipboard-preservation-helper-020))
 
 Tested on one HAD-W32 PC running OpenHarmony 7.0.0.130 (API 26). The stock
 `org.harmonyuse.helper` 0.1.0 advertises an enabled, visible `ClipboardAbility`
